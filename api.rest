@@ -1,0 +1,114 @@
+@baseUrl = http://localhost:5000
+
+### 1. Test Express server
+GET {{baseUrl}}/
+
+### 2. Check MySQL database connection
+GET {{baseUrl}}/api/health
+
+### 3. Get all users
+GET {{baseUrl}}/api/users
+
+### 4. Get a user by ID
+GET {{baseUrl}}/api/users/1
+
+### 5. Create a new user
+POST {{baseUrl}}/api/users
+Content-Type: application/json
+
+{	
+	"jamiaNo": "2020JM012",
+  	"name":	"Kabeer",
+    "category":"senior",	
+    "campus": "Madeenathunnoor Garden",
+    "point"	: 10
+
+}
+
+### 6. Create another user
+POST {{baseUrl}}/api/users
+Content-Type: application/json
+
+{
+  "name": "Ahmed",
+  "email": "ahmed@example.com"
+}
+
+### 7. Delete a user by ID
+DELETE {{baseUrl}}/api/users/2
+
+
+### 6. Create another user
+
+POST {{baseUrl}}/api/users/verify/
+Content-Type: application/json
+
+
+### 6. Create another user
+
+POST {{baseUrl}}api/users/save-token
+Content-Type: application/json
+
+{
+"userId": 1,
+"token": "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]",
+"deviceType": "android"
+}
+
+####
+
+POST {{baseUrl}}api/users/send-notification
+Content-Type: application/json
+
+{
+"userId": 1,
+"title": "Hello from XAMPP Server!",
+"body": "This push notification was successfully triggered via REST Client.",
+"data": {
+"screen": "dashboard"
+}
+}
+
+
+
+### Send notification to participant 142
+POST http://localhost:5000/api/notifications/send-user
+Content-Type: application/json
+Authorization: Bearer YOUR_ADMIN_TOKEN
+
+{
+  "userId": 142,
+  "title": "Hey Muhammed, Claim Your Glocal Points",
+  "body": "Your first notification from our Node.js backend!",
+  "data": {
+    "screen": "index",
+    "type": "announcement"
+
+  }
+}
+
+
+
+
+### Broadcast notification to all participants - push and normal
+POST http://localhost:5000/api/notifications/broadcast
+Content-Type: application/json
+Authorization: Bearer YOUR_ADMIN_JWT
+
+{
+    "title": "Rendezvous Main Stage is Live!",
+    "body": "The main stage has started. Join us now!",
+    "type": "live",
+    "data": {
+        "route": "/live",
+        "actionLabel": "Watch now"
+    }
+}
+###
+
+PATCH http://localhost:5000/api/admin/live/stages/5/status
+Content-Type: application/json
+
+{
+    "status": "LIVE"
+}

@@ -1,0 +1,63 @@
+
+### Send notification to participant 142
+POST http://localhost:5000/api/notifications/send-user
+Content-Type: application/json
+Authorization: Bearer YOUR_ADMIN_TOKEN
+
+{
+  "userId": 1,
+  "title": "Rendezvous 2026",
+  "body": "Your first notification from our Node.js backend!",
+  "data": {
+    "screen": "index",
+    "type": "announcement"
+  }
+}
+
+
+### Broadcast notification to all participants
+POST http://localhost:5000/api/notifications/broadcastdual
+Content-Type: application/json
+Authorization: Bearer YOUR_ADMIN_TOKEN
+
+{
+  "title": "Rendezvous 2026",
+  "body": "Important announcement! The festival activities are starting soon. Stay tuned.",
+  "data": {
+    "type": "announcement",
+    "screen": "index"
+  }
+} 
+
+
+
+### Send notification to participants of program ID 12
+POST http://localhost:5000/api/notifications/send-program
+Content-Type: application/json
+Authorization: Bearer YOUR_ADMIN_TOKEN
+
+{
+  "programId": 1,
+  "title": "   Announcement",
+  "body": "Your program Tartheel is scheduled to begin at 10:00 AM. Please report to the assigned stage.",
+  "data": {
+    "screen": "program-details"
+  }
+
+}
+
+### Glocal points notification
+POST http://localhost:5000/api/notifications/broadcastdual
+Content-Type: application/json
+Authorization: Bearer YOUR_ADMIN_JWT
+
+{
+    "title": "You earned 50 Glocal Points!",
+    "body": "Congratulations! Your participation earned you 50 points.",
+    "type": "points",
+    "data": {
+        "route": "/glocal-events",
+        "actionLabel": "View points"
+    }
+}
+

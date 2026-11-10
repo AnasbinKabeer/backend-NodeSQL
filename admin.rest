@@ -1,0 +1,12 @@
+POST http://localhost:5000/api/admin/login
+Content-Type: application/json
+
+{
+    "email": "admin@rendezvous.in",
+    "password": "rend@531488"
+}
+
+###
+
+GET http://localhost:5000/api/admin/dashboard
+Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpZCI6MSwicm9sZSI6InN1cGVyX2FkbWluIiwidHlwZSI6ImFkbWluIiwiaWF0IjoxNzkzNzcwODgxLCJleHAiOjE3OTM3OTk2ODF9.iBch43Q1Qm_Lt-KQPocpYflYgb-W0rauJCU2A3ysLgM
