@@ -71,7 +71,7 @@ exports.getProgramlistByStudentId = async (req, res) => {
              s.stage_id
              FROM programlist pl
             JOIN programs p ON pl.program = p.id
-            LEFT JOIN schedule s ON s.program_name = p.id   
+            LEFT JOIN schedule s ON s.program_id = p.id   
             WHERE pl.student = ?`,
             [req.params.id]
         );
