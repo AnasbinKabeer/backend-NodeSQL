@@ -57,15 +57,22 @@ exports.getProgramsById = async (req, res) => {
 exports.getProgramlistByStudentId = async (req, res) => {
     try {
         const [programlist] = await db.execute(
+
             `SELECT 
-                pl.id, 
-                pl.student, 
-                pl.campus, 
-                pl.status,
-                p.name AS program 
+             pl.id, 
+             pl.student, 
+             pl.campus, 
+             pl.status,
+             p.name AS program,
+             p.category ,       
+             s.start_time,       
+             s.end_time  ,    
+             s.event_date,
+             s.stage_id
              FROM programlist pl
-             JOIN programs p ON pl.program = p.id
-             WHERE pl.student = ?`,
+            JOIN programs p ON pl.program = p.id
+            LEFT JOIN schedule s ON s.program_name = p.id   
+            WHERE pl.student = ?`,
             [req.params.id]
         );
 

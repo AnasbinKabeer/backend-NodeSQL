@@ -1,0 +1,1298 @@
+const crypto = require("crypto");
+const db = require("../config/db");
+
+// ==========================================
+// HELPERS
+// ==========================================
+
+const token = () => crypto.randomBytes(32).toString("hex");
+
+const hash = (value) =>
+    crypto.createHash("sha256").update(value).digest("hex");
+
+const reference = () => `GC-${crypto.randomUUID()}`;
+
+const validToken = (value) =>
+    typeof value === "string" &&
+    /^[a-f0-9]{64}$/.test(value);
+
+const validPositive = (value) =>
+    Number.isSafeInteger(value) && value > 0;
+
+const fail = (message, status = 400) =>
+    Object.assign(new Error(message), { status });
+
+const errorResponse = (res, err, label) => {
+    console.error(label, err);
+
+    return res.status(err.status || 500).json({
+        success: false,
+        message: err.status
+            ? err.message
+            : "Unable to process request"
+    });
+};
+
+// Get student's JamiaNo using student ID
+const getJamiaNo = async (conn, id) => {
+    const [rows] = await conn.execute(
+        `SELECT jamiaNo
+         FROM students
+         WHERE id = ?
+         LIMIT 1`,
+        [id]
+    );
+
+    if (!rows.length || !rows[0].jamiaNo) {
+        throw fail("Student not found", 404);
+    }
+
+    return rows[0].jamiaNo;
+};
+
+// Create wallet if it doesn't exist
+const ensureWallet = async (conn, jamiaNo) => {
+    await conn.execute(
+        `INSERT INTO glocal_wallets (jamia_no)
+         VALUES (?)
+         ON DUPLICATE KEY UPDATE jamia_no = VALUES(jamia_no)`,
+        [jamiaNo]
+    );
+};
+
+// Pagination helper
+const pagination = (
+    query,
+    defaultLimit = 30,
+    maxLimit = 100
+) => {
+    const l = Number(query.limit);
+    const o = Number(query.offset);
+
+    return {
+        limit:
+            Number.isSafeInteger(l) && l > 0
+                ? Math.min(l, maxLimit)
+                : defaultLimit,
+
+        offset:
+            Number.isSafeInteger(o) && o >= 0
+                ? o
+                : 0
+    };
+};
+
+// Transaction helper
+const runTransaction = async (work) => {
+    const conn = await db.getConnection();
+
+    let active = false;
+
+    try {
+        await conn.beginTransaction();
+        active = true;
+
+        const result = await work(conn);
+
+        await conn.commit();
+        active = false;
+
+        return result;
+
+    } catch (err) {
+        if (active) {
+            try {
+                await conn.rollback();
+            } catch (rollbackError) {
+                console.error("Glocal rollback:", rollbackError);
+            }
+        }
+
+        throw err;
+
+    } finally {
+        conn.release();
+    }
+};
+
+// Format wallet response
+const walletOutput = (row) => ({
+    balance: Number(row.balance),
+    totalEarned: Number(row.totalEarned),
+    totalRedeemed: Number(row.totalRedeemed),
+    status: row.status
+});
+
+
+// ==========================================
+// 1. STUDENT GET WALLET
+// GET /api/glocal/wallet
+// ==========================================
+
+exports.getWallet = async (req, res) => {
+    try {
+        const jamiaNo = await getJamiaNo(
+            db,
+            req.user.id
+        );
+
+        await ensureWallet(db, jamiaNo);
+
+        const [rows] = await db.execute(
+            `SELECT
+                balance,
+                total_earned AS totalEarned,
+                total_redeemed AS totalRedeemed,
+                status
+
+             FROM glocal_wallets
+
+             WHERE jamia_no = ?
+
+             LIMIT 1`,
+            [jamiaNo]
+        );
+
+        if (!rows.length) {
+            throw fail("Wallet not found", 404);
+        }
+
+        return res.json({
+            success: true,
+            data: walletOutput(rows[0])
+        });
+
+    } catch (err) {
+        return errorResponse(res, err, "getWallet");
+    }
+};
+
+
+// ==========================================
+// 2. STUDENT GET ACTIVITIES
+// GET /api/glocal/activities
+// ==========================================
+
+exports.getActivities = async (req, res) => {
+    try {
+        const jamiaNo = await getJamiaNo(
+            db,
+            req.user.id
+        );
+
+        const [rows] = await db.execute(
+            `
+            SELECT
+                a.id,
+                a.title,
+                a.description,
+                a.coins,
+                a.starts_at AS startsAt,
+                a.ends_at AS endsAt,
+                a.status,
+
+                EXISTS (
+                    SELECT 1
+                    FROM glocal_transactions t
+                    WHERE t.jamia_no = ?
+                    AND t.activity_id = a.id
+                    AND t.type = 'earn'
+                ) AS claimed
+
+            FROM glocal_activities a
+
+            WHERE a.status IN ('active', 'inactive')
+
+            ORDER BY a.created_at DESC
+            `,
+            [jamiaNo]
+        );
+
+        return res.json({
+            success: true,
+            data: rows.map((r) => ({
+                ...r,
+                coins: Number(r.coins),
+                claimed: Boolean(r.claimed)
+            }))
+        });
+
+    } catch (err) {
+        return errorResponse(res, err, "getActivities");
+    }
+};
+
+
+// ==========================================
+// 3. STUDENT CLAIM COINS
+// POST /api/glocal/claim
+// ==========================================
+
+exports.claimCoins = async (req, res) => {
+    try {
+        const { activityId, qrToken } = req.body || {};
+
+        const id = Number(activityId);
+
+        if (
+            !validPositive(id) ||
+            !validToken(qrToken)
+        ) {
+            throw fail(
+                "Valid activity ID and QR token required"
+            );
+        }
+
+        const result = await runTransaction(async (conn) => {
+
+            const jamiaNo = await getJamiaNo(
+                conn,
+                req.user.id
+            );
+
+            await ensureWallet(conn, jamiaNo);
+
+            // Lock activity
+            const [activities] = await conn.execute(
+                `
+                SELECT *,
+                    (starts_at IS NULL OR starts_at <= NOW()) AS started,
+                    (ends_at IS NULL OR ends_at >= NOW()) AS notEnded
+
+                FROM glocal_activities
+
+                WHERE id = ?
+
+                FOR UPDATE
+                `,
+                [id]
+            );
+
+            if (!activities.length) {
+                throw fail("Activity not found", 404);
+            }
+
+            const activity = activities[0];
+
+            if (activity.status !== "active") {
+                throw fail("Activity is not active");
+            }
+
+            if (!Number(activity.started)) {
+                throw fail("Activity has not started");
+            }
+
+            if (!Number(activity.notEnded)) {
+                throw fail("Activity has ended");
+            }
+
+            // Verify QR
+            if (hash(qrToken) !== activity.qr_token_hash) {
+                throw fail("Invalid activity QR");
+            }
+
+            // Lock wallet
+            const [wallets] = await conn.execute(
+                `
+                SELECT *
+                FROM glocal_wallets
+                WHERE jamia_no = ?
+                FOR UPDATE
+                `,
+                [jamiaNo]
+            );
+
+            const wallet = wallets[0];
+
+            if (!wallet || wallet.status !== "active") {
+                throw fail("Wallet is blocked", 403);
+            }
+
+            const amount = Number(activity.coins);
+            const before = Number(wallet.balance);
+            const after = before + amount;
+
+            if (
+                !validPositive(amount) ||
+                !Number.isSafeInteger(after)
+            ) {
+                throw fail("Invalid reward amount");
+            }
+
+            const ref = reference();
+
+            // Insert earning transaction
+            await conn.execute(
+                `
+                INSERT INTO glocal_transactions (
+                    reference,
+                    jamia_no,
+                    type,
+                    amount,
+                    balance_before,
+                    balance_after,
+                    activity_id,
+                    description,
+                    actor_id
+                )
+
+                VALUES (?, ?, 'earn', ?, ?, ?, ?, ?, ?)
+                `,
+                [
+                    ref,
+                    jamiaNo,
+                    amount,
+                    before,
+                    after,
+                    activity.id,
+                    activity.title,
+                    String(req.user.id)
+                ]
+            );
+
+            // Update wallet
+            await conn.execute(
+                `
+                UPDATE glocal_wallets
+
+                SET balance = ?,
+                    total_earned = total_earned + ?
+
+                WHERE jamia_no = ?
+                `,
+                [
+                    after,
+                    amount,
+                    jamiaNo
+                ]
+            );
+
+            return {
+                reference: ref,
+                earned: amount,
+                balance: after
+            };
+        });
+
+        return res.json({
+            success: true,
+            message: "Glocal Coins credited successfully",
+            data: result
+        });
+
+    } catch (err) {
+
+        if (err.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                success: false,
+                message: "You have already claimed this activity"
+            });
+        }
+
+        return errorResponse(res, err, "claimCoins");
+    }
+};
+
+
+// ==========================================
+// 4. STUDENT TRANSACTION HISTORY
+// GET /api/glocal/transactions
+// ==========================================
+
+exports.getTransactions = async (req, res) => {
+    try {
+        const jamiaNo = await getJamiaNo(
+            db,
+            req.user.id
+        );
+
+        const { limit, offset } = pagination(req.query);
+
+        const [rows] = await db.query(
+            `
+            SELECT
+                id,
+                reference,
+                type,
+                amount,
+                balance_before AS balanceBefore,
+                balance_after AS balanceAfter,
+                activity_id AS activityId,
+                description,
+                created_at AS createdAt
+
+            FROM glocal_transactions
+
+            WHERE jamia_no = ?
+
+            ORDER BY id DESC
+
+            LIMIT ? OFFSET ?
+            `,
+            [
+                jamiaNo,
+                limit,
+                offset
+            ]
+        );
+
+        return res.json({
+            success: true,
+            data: rows.map((r) => ({
+                ...r,
+                amount: Number(r.amount),
+                balanceBefore: Number(r.balanceBefore),
+                balanceAfter: Number(r.balanceAfter)
+            }))
+        });
+
+    } catch (err) {
+        return errorResponse(res, err, "getTransactions");
+    }
+};
+
+
+// ==========================================
+// 5. STUDENT GENERATE REDEMPTION QR
+// POST /api/glocal/redeem-qr
+// ==========================================
+
+exports.generateRedeemQR = async (req, res) => {
+    try {
+        const result = await runTransaction(async (conn) => {
+
+            const jamiaNo = await getJamiaNo(
+                conn,
+                req.user.id
+            );
+
+            await ensureWallet(conn, jamiaNo);
+
+            // Lock wallet
+            const [rows] = await conn.execute(
+                `
+                SELECT status
+                FROM glocal_wallets
+                WHERE jamia_no = ?
+                FOR UPDATE
+                `,
+                [jamiaNo]
+            );
+
+            if (
+                !rows.length ||
+                rows[0].status !== "active"
+            ) {
+                throw fail("Wallet is blocked", 403);
+            }
+
+            const qrToken = token();
+
+            await conn.execute(
+                `
+                UPDATE glocal_wallets
+
+                SET redeem_token_hash = ?,
+                    redeem_token_expires_at =
+                        DATE_ADD(NOW(), INTERVAL 60 SECOND)
+
+                WHERE jamia_no = ?
+                `,
+                [
+                    hash(qrToken),
+                    jamiaNo
+                ]
+            );
+
+            return {
+                qrToken,
+                expiresIn: 60
+            };
+        });
+
+        return res.json({
+            success: true,
+            data: result
+        });
+
+    } catch (err) {
+        return errorResponse(
+            res,
+            err,
+            "generateRedeemQR"
+        );
+    }
+};
+
+
+// ==========================================
+// 6. MERCHANT PREVIEW STUDENT QR
+// POST /api/glocal/merchant/preview
+// ==========================================
+
+exports.merchantPreview = async (req, res) => {
+    try {
+        const { qrToken } = req.body || {};
+
+        if (!validToken(qrToken)) {
+            throw fail("Invalid QR token");
+        }
+
+        const [rows] = await db.execute(
+            `
+            SELECT
+                w.jamia_no AS jamiaNo,
+                w.balance,
+                s.name
+
+            FROM glocal_wallets w
+
+            INNER JOIN students s
+                ON s.jamiaNo = w.jamia_no
+
+            WHERE w.redeem_token_hash = ?
+                AND w.redeem_token_expires_at > NOW()
+                AND w.status = 'active'
+
+            LIMIT 1
+            `,
+            [hash(qrToken)]
+        );
+
+        if (!rows.length) {
+            throw fail("Invalid or expired QR code");
+        }
+
+        return res.json({
+            success: true,
+            data: {
+                jamiaNo: rows[0].jamiaNo,
+                name: rows[0].name,
+                balance: Number(rows[0].balance)
+            }
+        });
+
+    } catch (err) {
+        return errorResponse(
+            res,
+            err,
+            "merchantPreview"
+        );
+    }
+};
+
+
+// ==========================================
+// 7. MERCHANT REDEEM COINS
+// POST /api/glocal/merchant/redeem
+// ==========================================
+
+exports.merchantRedeem = async (req, res) => {
+    try {
+        const {
+            qrToken,
+            amount,
+            idempotencyKey
+        } = req.body || {};
+
+        if (
+            !validToken(qrToken) ||
+            !validPositive(amount) ||
+            typeof idempotencyKey !== "string" ||
+            idempotencyKey.length < 8 ||
+            idempotencyKey.length > 100
+        ) {
+            throw fail("Invalid redemption details");
+        }
+
+        // Admin middleware sets req.admin, not req.user.
+        const merchantId = String(req.admin.id);
+
+        const tokenHash = hash(qrToken);
+
+        const result = await runTransaction(async (conn) => {
+
+            // Check previous request first.
+            const [existing] = await conn.execute(
+                `
+                SELECT
+                    reference,
+                    amount,
+                    balance_after,
+                    merchant_id,
+                    redeemed_student,
+                    qr_token_hash_used
+
+                FROM glocal_transactions
+
+                WHERE idempotency_key = ?
+                    AND type = 'redeem'
+
+                LIMIT 1
+                `,
+                [idempotencyKey]
+            );
+
+            if (existing.length) {
+                const previous = existing[0];
+
+                const sameRequest =
+                    Number(previous.amount) === -amount &&
+                    String(previous.merchant_id) === merchantId &&
+                    previous.qr_token_hash_used === tokenHash;
+
+                if (!sameRequest) {
+                    throw fail(
+                        "Idempotency key already used for another redemption",
+                        409
+                    );
+                }
+
+                return {
+                    alreadyProcessed: true,
+                    reference: previous.reference,
+                    student: previous.redeemed_student,
+                    redeemed: amount,
+                    balance: Number(previous.balance_after)
+                };
+            }
+
+            // Lock wallet
+            const [wallets] = await conn.execute(
+                `
+                SELECT *
+
+                FROM glocal_wallets
+
+                WHERE redeem_token_hash = ?
+                    AND redeem_token_expires_at > NOW()
+                    AND status = 'active'
+
+                FOR UPDATE
+                `,
+                [tokenHash]
+            );
+
+            if (!wallets.length) {
+                throw fail("Invalid or expired student QR");
+            }
+
+            const wallet = wallets[0];
+
+            const before = Number(wallet.balance);
+
+            if (before < amount) {
+                throw fail("Insufficient Glocal Coins");
+            }
+
+            const after = before - amount;
+
+            // Consume QR and deduct balance
+            const [updated] = await conn.execute(
+                `
+                UPDATE glocal_wallets
+
+                SET balance = balance - ?,
+                    total_redeemed = total_redeemed + ?,
+                    redeem_token_hash = NULL,
+                    redeem_token_expires_at = NULL
+
+                WHERE id = ?
+                    AND balance >= ?
+                    AND redeem_token_hash = ?
+                    AND redeem_token_expires_at > NOW()
+                `,
+                [
+                    amount,
+                    amount,
+                    wallet.id,
+                    amount,
+                    tokenHash
+                ]
+            );
+
+            if (updated.affectedRows !== 1) {
+                throw fail("Redemption could not be completed");
+            }
+
+            const ref = reference();
+
+            // Record transaction
+            await conn.execute(
+                `
+                INSERT INTO glocal_transactions (
+                    reference,
+                    idempotency_key,
+                    jamia_no,
+                    type,
+                    amount,
+                    balance_before,
+                    balance_after,
+                    description,
+                    actor_id,
+                    merchant_id,
+                    redeemed_student,
+                    qr_token_hash_used
+                )
+
+                VALUES (?, ?, ?, 'redeem', ?, ?, ?, ?, ?, ?, ?, ?)
+                `,
+                [
+                    ref,
+                    idempotencyKey,
+                    wallet.jamia_no,
+                    -amount,
+                    before,
+                    after,
+                    "Glocal Store redemption",
+                    merchantId,
+                    merchantId,
+                    wallet.jamia_no,
+                    tokenHash
+                ]
+            );
+
+            return {
+                alreadyProcessed: false,
+                reference: ref,
+                student: wallet.jamia_no,
+                redeemed: amount,
+                balance: after
+            };
+        });
+
+        const {
+            alreadyProcessed,
+            ...data
+        } = result;
+
+        return res.json({
+            success: true,
+            message: alreadyProcessed
+                ? "Redemption already processed"
+                : "Redemption successful",
+            data
+        });
+
+    } catch (err) {
+
+        if (err.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                success: false,
+                message: "Duplicate redemption request; retry with the same idempotency key"
+            });
+        }
+
+        return errorResponse(
+            res,
+            err,
+            "merchantRedeem"
+        );
+    }
+};
+
+
+// ==========================================
+// 8. ADMIN CREATE ACTIVITY + QR
+// POST /api/glocal/admin/activities
+// ==========================================
+
+exports.createActivity = async (req, res) => {
+    try {
+        const {
+            title,
+            description,
+            coins,
+            startsAt,
+            endsAt
+        } = req.body || {};
+
+        if (
+            typeof title !== "string" ||
+            !title.trim() ||
+            !validPositive(coins)
+        ) {
+            throw fail(
+                "Valid title and positive coin amount required"
+            );
+        }
+
+        if (
+            description != null &&
+            typeof description !== "string"
+        ) {
+            throw fail("Invalid description");
+        }
+
+        if (
+            startsAt != null &&
+            (
+                typeof startsAt !== "string" ||
+                !Number.isFinite(Date.parse(startsAt))
+            )
+        ) {
+            throw fail("Invalid start date");
+        }
+
+        if (
+            endsAt != null &&
+            (
+                typeof endsAt !== "string" ||
+                !Number.isFinite(Date.parse(endsAt))
+            )
+        ) {
+            throw fail("Invalid end date");
+        }
+
+        if (
+            startsAt &&
+            endsAt &&
+            Date.parse(startsAt) >= Date.parse(endsAt)
+        ) {
+            throw fail("End time must be after start time");
+        }
+
+        const qrToken = token();
+
+        const [result] = await db.execute(
+            `
+            INSERT INTO glocal_activities (
+                title,
+                description,
+                coins,
+                qr_token_hash,
+                starts_at,
+                ends_at,
+                status,
+                created_by
+            )
+
+            VALUES (?, ?, ?, ?, ?, ?, 'active', ?)
+            `,
+            [
+                title.trim(),
+                description?.trim() || null,
+                coins,
+                hash(qrToken),
+                startsAt || null,
+                endsAt || null,
+                String(req.admin.id)
+            ]
+        );
+
+        return res.status(201).json({
+            success: true,
+            message: "Activity created",
+
+            data: {
+                id: result.insertId,
+                title: title.trim(),
+                coins,
+                qrToken
+            }
+        });
+
+    } catch (err) {
+        return errorResponse(
+            res,
+            err,
+            "createActivity"
+        );
+    }
+};
+
+
+// ==========================================
+// 9. ADMIN REGENERATE ACTIVITY QR
+// POST /api/glocal/admin/activities/:id/regenerate-qr
+// ==========================================
+
+exports.regenerateActivityQR = async (req, res) => {
+    try {
+        const id = Number(req.params.id);
+
+        if (!validPositive(id)) {
+            throw fail("Invalid activity ID");
+        }
+
+        const qrToken = token();
+
+        const [result] = await db.execute(
+            `
+            UPDATE glocal_activities
+
+            SET qr_token_hash = ?
+
+            WHERE id = ?
+            `,
+            [
+                hash(qrToken),
+                id
+            ]
+        );
+
+        if (result.affectedRows !== 1) {
+            throw fail("Activity not found", 404);
+        }
+
+        return res.json({
+            success: true,
+            message: "Activity QR regenerated",
+
+            data: {
+                activityId: id,
+                qrToken
+            }
+        });
+
+    } catch (err) {
+        return errorResponse(
+            res,
+            err,
+            "regenerateActivityQR"
+        );
+    }
+};
+
+
+// ==========================================
+// 10. ADMIN ADJUST STUDENT WALLET
+// POST /api/glocal/admin/adjust
+// ==========================================
+
+exports.adjustWallet = async (req, res) => {
+    try {
+        const {
+            jamiaNo,
+            amount,
+            reason
+        } = req.body || {};
+
+        if (
+            typeof jamiaNo !== "string" ||
+            !jamiaNo.trim() ||
+            !Number.isSafeInteger(amount) ||
+            amount === 0 ||
+            typeof reason !== "string" ||
+            !reason.trim()
+        ) {
+            throw fail(
+                "JamiaNo, non-zero integer amount and reason required"
+            );
+        }
+
+        const result = await runTransaction(async (conn) => {
+
+            // Verify student
+            const [students] = await conn.execute(
+                `
+                SELECT jamiaNo
+                FROM students
+                WHERE jamiaNo = ?
+                LIMIT 1
+                `,
+                [jamiaNo.trim()]
+            );
+
+            if (!students.length) {
+                throw fail("Student not found", 404);
+            }
+
+            const studentJamiaNo = students[0].jamiaNo;
+
+            await ensureWallet(conn, studentJamiaNo);
+
+            // Lock wallet
+            const [wallets] = await conn.execute(
+                `
+                SELECT *
+                FROM glocal_wallets
+                WHERE jamia_no = ?
+                FOR UPDATE
+                `,
+                [studentJamiaNo]
+            );
+
+            const wallet = wallets[0];
+
+            if (!wallet || wallet.status !== "active") {
+                throw fail("Wallet is blocked", 403);
+            }
+
+            const before = Number(wallet.balance);
+            const after = before + amount;
+
+            if (
+                !Number.isSafeInteger(after) ||
+                after < 0
+            ) {
+                throw fail("Adjustment exceeds wallet balance");
+            }
+
+            // Update wallet
+            await conn.execute(
+                `
+                UPDATE glocal_wallets
+
+                SET balance = ?,
+                    total_earned = total_earned + ?,
+                    total_redeemed = total_redeemed + ?
+
+                WHERE jamia_no = ?
+                `,
+                [
+                    after,
+                    Math.max(amount, 0),
+                    Math.max(-amount, 0),
+                    studentJamiaNo
+                ]
+            );
+
+            const ref = reference();
+
+            // Record adjustment
+            await conn.execute(
+                `
+                INSERT INTO glocal_transactions (
+                    reference,
+                    jamia_no,
+                    type,
+                    amount,
+                    balance_before,
+                    balance_after,
+                    description,
+                    actor_id
+                )
+
+                VALUES (?, ?, 'adjustment', ?, ?, ?, ?, ?)
+                `,
+                [
+                    ref,
+                    studentJamiaNo,
+                    amount,
+                    before,
+                    after,
+                    reason.trim(),
+                    String(req.admin.id)
+                ]
+            );
+
+            return {
+                reference: ref,
+                jamiaNo: studentJamiaNo,
+                adjustment: amount,
+                balance: after
+            };
+        });
+
+        return res.json({
+            success: true,
+            message: "Wallet adjusted successfully",
+            data: result
+        });
+
+    } catch (err) {
+        return errorResponse(
+            res,
+            err,
+            "adjustWallet"
+        );
+    }
+};
+
+
+// ==========================================
+// 11. ADMIN TRANSACTION HISTORY
+// GET /api/glocal/admin/transactions
+// ==========================================
+
+exports.adminTransactions = async (req, res) => {
+    try {
+        const { limit, offset } = pagination(
+            req.query,
+            200,
+            200
+        );
+
+        const [rows] = await db.query(
+            `
+            SELECT
+                t.id,
+                t.reference,
+                t.jamia_no AS jamiaNo,
+                s.name,
+                t.type,
+                t.amount,
+                t.balance_before AS balanceBefore,
+                t.balance_after AS balanceAfter,
+                t.activity_id AS activityId,
+                t.description,
+                t.actor_id AS actorId,
+                t.merchant_id AS merchantId,
+                t.created_at AS createdAt
+
+            FROM glocal_transactions t
+
+            LEFT JOIN students s
+                ON s.jamiaNo = t.jamia_no
+
+            ORDER BY t.id DESC
+
+            LIMIT ? OFFSET ?
+            `,
+            [
+                limit,
+                offset
+            ]
+        );
+
+        return res.json({
+            success: true,
+
+            data: rows.map((r) => ({
+                ...r,
+                amount: Number(r.amount),
+                balanceBefore: Number(r.balanceBefore),
+                balanceAfter: Number(r.balanceAfter)
+            }))
+        });
+
+    } catch (err) {
+        return errorResponse(
+            res,
+            err,
+            "adminTransactions"
+        );
+    }
+};
+
+
+// ==========================================
+// 12. ADMIN LIST ACTIVITIES
+// GET /api/glocal/admin/activities
+// ==========================================
+
+exports.adminActivities = async (req, res) => {
+    try {
+        const [rows] = await db.execute(
+            `
+            SELECT
+                a.id,
+                a.title,
+                a.description,
+                a.coins,
+                a.starts_at AS startsAt,
+                a.ends_at AS endsAt,
+                a.status,
+                a.created_at AS createdAt,
+
+                COUNT(t.id) AS claims,
+
+                COALESCE(
+                    SUM(t.amount),
+                    0
+                ) AS coinsDistributed
+
+            FROM glocal_activities a
+
+            LEFT JOIN glocal_transactions t
+                ON t.activity_id = a.id
+                AND t.type = 'earn'
+
+            GROUP BY a.id
+
+            ORDER BY a.id DESC
+            `
+        );
+
+        return res.json({
+            success: true,
+
+            data: rows.map((r) => ({
+                ...r,
+                coins: Number(r.coins),
+                claims: Number(r.claims),
+                coinsDistributed: Number(r.coinsDistributed)
+            }))
+        });
+
+    } catch (err) {
+        return errorResponse(
+            res,
+            err,
+            "adminActivities"
+        );
+    }
+
+};
+
+
+
+/**
+ * ADMIN: SEARCH STUDENT WALLETS
+ * GET /api/glocal/admin/wallets?search=...
+ */
+exports.adminWallets = async (req, res) => {
+    try {
+        const search = String(req.query.search || "").trim();
+
+        const limitValue = Number(req.query.limit);
+        const limit =
+            Number.isSafeInteger(limitValue) && limitValue > 0
+                ? Math.min(limitValue, 100)
+                : 50;
+
+        if (!search) {
+            return res.json({
+                success: true,
+                data: [],
+            });
+        }
+
+        const like = `%${search}%`;
+
+        const [rows] = await db.execute(
+            `
+            SELECT
+                w.jamia_no AS jamiaNo,
+                s.name,
+                w.balance,
+                w.total_earned AS totalEarned,
+                w.total_redeemed AS totalRedeemed,
+                w.status
+
+            FROM glocal_wallets w
+
+            LEFT JOIN students s
+                ON s.jamiaNo = w.jamia_no
+
+            WHERE
+                w.jamia_no LIKE ?
+                OR s.name LIKE ?
+
+            ORDER BY s.name ASC
+
+            LIMIT ?
+            `,
+            [like, like, limit]
+        );
+
+        return res.json({
+            success: true,
+            data: rows.map((row) => ({
+                ...row,
+                balance: Number(row.balance),
+                totalEarned: Number(row.totalEarned),
+                totalRedeemed: Number(row.totalRedeemed),
+            })),
+        });
+
+    } catch (err) {
+        console.error("adminWallets:", err);
+
+        return res.status(500).json({
+            success: false,
+            message: "Unable to fetch student wallets",
+        });
+    }
+};

@@ -37,11 +37,12 @@ async function getRecipientIds(connection, audienceType, audienceValue) {
 
         case "program":
             sql = `
-                SELECT DISTINCT s.id
-                FROM students s
-                INNER JOIN programlist pl ON pl.student = s.id
-                WHERE pl.program = ?
-            `;
+        SELECT DISTINCT s.id
+        FROM students s
+        INNER JOIN programlist pl
+            ON pl.student = s.jamiaNo
+        WHERE pl.program = ?
+    `;
             params = [audienceValue];
             break;
 
