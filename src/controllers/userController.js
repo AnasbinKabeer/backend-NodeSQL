@@ -37,7 +37,7 @@ exports.verifyStudent = async (req, res) => {
         }
 
         const [students] = await db.execute(
-            "SELECT id, jamiaNo, name, category, campus, point FROM students WHERE jamiaNo = ?",
+            "SELECT s.id, s.jamiaNo, s.name, s.category, s.campus, w.balance AS point FROM students s JOIN glocal_wallets w ON s.jamiaNo = w.jamia_no WHERE s.jamiaNo = ?",
             [jamiaNo.trim()]
         );
 

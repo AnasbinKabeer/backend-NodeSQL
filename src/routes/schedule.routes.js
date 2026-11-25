@@ -4,6 +4,8 @@ const router = express.Router();
 
 const db = require("../config/db");
 const { getSchedules } = require("../controllers/schedule.controller");
+const adminMiddleware = require("../middleware/admin.middleware");
+
 
 const STATUSES = ["upcoming", "live", "completed"];
 
@@ -110,18 +112,6 @@ function validate(b, partial = false) {
 /* ---------------- ADMIN AUTH ---------------- */
 
 // Replace with your actual admin authentication middleware.
-const requireAdmin = (req, res, next) => {
-    const apiKey = process.env.ADMIN_API_KEY;
-
-    if (!apiKey || req.headers["x-api-key"] !== apiKey) {
-        return res.status(401).json({
-            success: false,
-            message: "Unauthorized",
-        });
-    }
-
-    next();
-};
 
 /* ---------------- GET ROUTES ---------------- */
 
@@ -189,7 +179,7 @@ router.get("/:id", async (req, res) => {
 /* ---------------- CREATE SCHEDULE ---------------- */
 
 // POST /api/schedule
-router.post("/", requireAdmin, async (req, res) => {
+router.post("/", adminMiddleware, async (req, res) => {
     const err = validate(req.body);
 
     if (err) {
@@ -251,7 +241,7 @@ router.post("/", requireAdmin, async (req, res) => {
 /* ---------------- UPDATE SCHEDULE ---------------- */
 
 // PUT /api/schedule/:id
-router.put("/:id", requireAdmin, async (req, res) => {
+router.put("/:id", adminMiddleware, async (req, res) => {
     const err = validate(req.body, true);
 
     if (err) {
@@ -325,7 +315,7 @@ router.put("/:id", requireAdmin, async (req, res) => {
 /* ---------------- UPDATE STATUS ---------------- */
 
 // PATCH /api/schedule/:id/status
-router.patch("/:id/status", requireAdmin, async (req, res) => {
+router.patch("/:id/status", adminMiddleware, async (req, res) => {
     const { status } = req.body;
 
     if (!STATUSES.includes(status)) {
@@ -363,7 +353,7 @@ router.patch("/:id/status", requireAdmin, async (req, res) => {
 /* ---------------- DELETE SCHEDULE ---------------- */
 
 // DELETE /api/schedule/:id
-router.delete("/:id", requireAdmin, async (req, res) => {
+router.delete("/:id", adminMiddleware, async (req, res) => {
     try {
         const [result] = await db.query(
             "DELETE FROM schedule WHERE id = ?",

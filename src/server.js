@@ -10,6 +10,7 @@ const adminRoutes = require("./routes/admin.routes");
 const liveRoutes = require("./routes/live.routes");
 const adminLiveRoutes = require("./routes/adminLive.routes");
 const glocaRoutes = require("./routes/glocal.routes")
+const eventRoutes = require("./routes/event.routes");
 
 
 const adminMiddleware = require("./middleware/admin.middleware");
@@ -40,6 +41,9 @@ app.use("/api/admin", adminRoutes);
 app.use("/api/live", liveRoutes);
 
 app.use("/api/glocal", glocaRoutes)
+
+
+app.use("/api/events", eventRoutes);
 
 app.use("/api/schedule", require("./routes/schedule.routes"));
 
