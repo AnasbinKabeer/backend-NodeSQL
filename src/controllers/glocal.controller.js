@@ -22,6 +22,40 @@ const validPositive = (value) =>
 const fail = (message, status = 400) =>
     Object.assign(new Error(message), { status });
 
+// Decode a participant-card QR. Supports the Base64 JamiaNo format
+// and plain JamiaNo values for backward compatibility.
+const decodeParticipantQR = (value) => {
+    if (typeof value !== "string" || !value.trim() || value.length > 500) {
+        throw fail("Invalid participant card QR");
+    }
+
+    const raw = value.trim();
+    const normalized = raw.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized + "=".repeat((4 - normalized.length % 4) % 4);
+
+    try {
+        const decoded = Buffer.from(padded, "base64").toString("utf8").trim();
+        const canonical = Buffer.from(decoded, "utf8").toString("base64").replace(/=+$/, "");
+        const supplied = padded.replace(/=+$/, "");
+
+        if (
+            decoded &&
+            canonical === supplied &&
+            /^[A-Za-z0-9_-]{1,100}$/.test(decoded)
+        ) {
+            return decoded;
+        }
+    } catch (_) {
+        // Fall through to plain JamiaNo validation.
+    }
+
+    if (/^[A-Za-z0-9_-]{1,100}$/.test(raw)) {
+        return raw;
+    }
+
+    throw fail("Invalid participant card QR");
+};
+
 const errorResponse = (res, err, label) => {
     console.error(label, err);
 
@@ -120,7 +154,8 @@ const walletOutput = (row) => ({
     balance: Number(row.balance),
     totalEarned: Number(row.totalEarned),
     totalRedeemed: Number(row.totalRedeemed),
-    status: row.status
+    status: row.status,
+    welcomeClaimed: Boolean(row.welcomeClaimed)
 });
 
 
@@ -140,15 +175,20 @@ exports.getWallet = async (req, res) => {
 
         const [rows] = await db.execute(
             `SELECT
-                balance,
-                total_earned AS totalEarned,
-                total_redeemed AS totalRedeemed,
-                status
-
-             FROM glocal_wallets
-
-             WHERE jamia_no = ?
-
+                w.balance,
+                w.total_earned AS totalEarned,
+                w.total_redeemed AS totalRedeemed,
+                w.status,
+                EXISTS (
+                    SELECT 1
+                    FROM glocal_transactions t
+                    WHERE t.jamia_no = w.jamia_no
+                      AND t.type = 'earn'
+                      AND t.activity_id IS NULL
+                      AND t.description = 'Welcome Reward'
+                ) AS welcomeClaimed
+             FROM glocal_wallets w
+             WHERE w.jamia_no = ?
              LIMIT 1`,
             [jamiaNo]
         );
@@ -187,16 +227,31 @@ exports.getActivities = async (req, res) => {
                 a.title,
                 a.description,
                 a.coins,
+                a.event_id AS eventId,
+                a.requires_registration AS requiresRegistration,
                 a.starts_at AS startsAt,
                 a.ends_at AS endsAt,
                 a.status,
+
+                CASE
+                    WHEN a.requires_registration = 0 THEN 1
+                    WHEN a.event_id IS NULL THEN 0
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM event_registrations er
+                        WHERE er.event_id = a.event_id
+                          AND er.jamiaNo = ?
+                          AND er.status = 'registered'
+                    ) THEN 1
+                    ELSE 0
+                END AS isRegistered,
 
                 EXISTS (
                     SELECT 1
                     FROM glocal_transactions t
                     WHERE t.jamia_no = ?
-                    AND t.activity_id = a.id
-                    AND t.type = 'earn'
+                      AND t.activity_id = a.id
+                      AND t.type = 'earn'
                 ) AS claimed
 
             FROM glocal_activities a
@@ -205,7 +260,7 @@ exports.getActivities = async (req, res) => {
 
             ORDER BY a.created_at DESC
             `,
-            [jamiaNo]
+            [jamiaNo, jamiaNo]
         );
 
         return res.json({
@@ -213,6 +268,9 @@ exports.getActivities = async (req, res) => {
             data: rows.map((r) => ({
                 ...r,
                 coins: Number(r.coins),
+                eventId: r.eventId == null ? null : Number(r.eventId),
+                requiresRegistration: Boolean(r.requiresRegistration),
+                isRegistered: Boolean(r.isRegistered),
                 claimed: Boolean(r.claimed)
             }))
         });
@@ -289,6 +347,46 @@ exports.claimCoins = async (req, res) => {
             // Verify QR
             if (hash(qrToken) !== activity.qr_token_hash) {
                 throw fail("Invalid activity QR");
+            }
+
+            // Registration is separate from coin claiming. A participant must
+            // have an active registration for the linked event when required.
+            if (Number(activity.requires_registration) === 1) {
+                if (!activity.event_id) {
+                    throw fail("This activity is missing its linked event. Please contact the organiser.", 409);
+                }
+
+                const [registrations] = await conn.execute(
+                    `SELECT id
+                     FROM event_registrations
+                     WHERE event_id = ?
+                       AND jamiaNo = ?
+                       AND status = 'registered'
+                     LIMIT 1
+                     FOR UPDATE`,
+                    [activity.event_id, jamiaNo]
+                );
+
+                if (!registrations.length) {
+                    throw fail("Please register for this event before claiming Glocal Coins.", 403);
+                }
+            }
+
+            // Activity row is already locked above, so repeat claims for this
+            // activity are serialized even if the table has no unique index.
+            const [previousClaims] = await conn.execute(
+                `SELECT id
+                 FROM glocal_transactions
+                 WHERE jamia_no = ?
+                   AND activity_id = ?
+                   AND type = 'earn'
+                 LIMIT 1
+                 FOR UPDATE`,
+                [jamiaNo, activity.id]
+            );
+
+            if (previousClaims.length) {
+                throw fail("You have already claimed this activity", 409);
             }
 
             // Lock wallet
@@ -390,6 +488,125 @@ exports.claimCoins = async (req, res) => {
         }
 
         return errorResponse(res, err, "claimCoins");
+    }
+};
+
+
+// ==========================================
+// STUDENT: CLAIM WELCOME REWARD
+// POST /api/glocal/welcome-reward
+// ==========================================
+
+exports.claimWelcomeReward = async (req, res) => {
+    try {
+        const { qrValue } = req.body || {};
+        const scannedJamiaNo = decodeParticipantQR(qrValue);
+
+        const result = await runTransaction(async (conn) => {
+            // Never trust the scanned value alone: identify the logged-in student.
+            const loggedInJamiaNo = await getJamiaNo(conn, req.user.id);
+
+            if (String(scannedJamiaNo) !== String(loggedInJamiaNo)) {
+                throw fail("Please scan your own participant card", 403);
+            }
+
+            await ensureWallet(conn, loggedInJamiaNo);
+
+            // Serialize Welcome Reward claims for this student.
+            const [wallets] = await conn.execute(
+                `SELECT *
+                 FROM glocal_wallets
+                 WHERE jamia_no = ?
+                 FOR UPDATE`,
+                [loggedInJamiaNo]
+            );
+
+            const wallet = wallets[0];
+            if (!wallet || wallet.status !== "active") {
+                throw fail("Wallet is blocked", 403);
+            }
+
+            // Locking read is important here: it sees the latest committed claim
+            // after a concurrent request releases the wallet lock.
+            const [previous] = await conn.execute(
+                `SELECT id
+                 FROM glocal_transactions
+                 WHERE jamia_no = ?
+                   AND type = 'earn'
+                   AND activity_id IS NULL
+                   AND description = 'Welcome Reward'
+                 LIMIT 1
+                 FOR UPDATE`,
+                [loggedInJamiaNo]
+            );
+
+            if (previous.length) {
+                throw fail("Welcome reward already claimed", 409);
+            }
+
+            const amount = 5;
+            const before = Number(wallet.balance);
+            const after = before + amount;
+
+            if (!Number.isSafeInteger(after)) {
+                throw fail("Invalid wallet balance");
+            }
+
+            const ref = reference();
+
+            await conn.execute(
+                `INSERT INTO glocal_transactions (
+                    reference,
+                    jamia_no,
+                    type,
+                    amount,
+                    balance_before,
+                    balance_after,
+                    activity_id,
+                    description,
+                    actor_id
+                ) VALUES (?, ?, 'earn', ?, ?, ?, NULL, ?, ?)`,
+                [
+                    ref,
+                    loggedInJamiaNo,
+                    amount,
+                    before,
+                    after,
+                    "Welcome Reward",
+                    String(req.user.id)
+                ]
+            );
+
+            await conn.execute(
+                `UPDATE glocal_wallets
+                 SET balance = ?,
+                     total_earned = total_earned + ?
+                 WHERE jamia_no = ?`,
+                [after, amount, loggedInJamiaNo]
+            );
+
+            return {
+                reference: ref,
+                earned: amount,
+                balance: after
+            };
+        });
+
+        return res.json({
+            success: true,
+            message: "Welcome reward claimed successfully!",
+            data: result
+        });
+
+    } catch (err) {
+        if (err.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({
+                success: false,
+                message: "Welcome reward already claimed"
+            });
+        }
+
+        return errorResponse(res, err, "claimWelcomeReward");
     }
 };
 
@@ -804,7 +1021,9 @@ exports.createActivity = async (req, res) => {
             description,
             coins,
             startsAt,
-            endsAt
+            endsAt,
+            eventId,
+            requiresRegistration = false
         } = req.body || {};
 
         if (
@@ -852,31 +1071,61 @@ exports.createActivity = async (req, res) => {
             throw fail("End time must be after start time");
         }
 
+        const normalizedEventId = eventId == null || eventId === ""
+            ? null
+            : Number(eventId);
+        const registrationRequired =
+            requiresRegistration === true ||
+            requiresRegistration === 1 ||
+            requiresRegistration === "1" ||
+            requiresRegistration === "true";
+
+        if (normalizedEventId !== null && !validPositive(normalizedEventId)) {
+            throw fail("Invalid linked event ID");
+        }
+
+        if (registrationRequired && normalizedEventId === null) {
+            throw fail("Select an event when registration is required");
+        }
+
+        if (normalizedEventId !== null) {
+            const [linkedEvents] = await db.execute(
+                `SELECT id FROM events WHERE id = ? LIMIT 1`,
+                [normalizedEventId]
+            );
+            if (!linkedEvents.length) {
+                throw fail("Linked event not found", 404);
+            }
+        }
+
         const qrToken = token();
 
         const [result] = await db.execute(
             `
-            INSERT INTO glocal_activities (
-                title,
-                description,
-                coins,
-                qr_token_hash,
-                starts_at,
-                ends_at,
-                status,
-                created_by
-            )
-
-            VALUES (?, ?, ?, ?, ?, ?, 'active', ?)
-            `,
+    INSERT INTO glocal_activities (
+        event_id,
+        title,
+        description,
+        coins,
+        qr_token_hash,
+        starts_at,
+        ends_at,
+        status,
+        created_by,
+        requires_registration
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+    `,
             [
+                normalizedEventId,
                 title.trim(),
                 description?.trim() || null,
                 coins,
                 hash(qrToken),
                 startsAt || null,
                 endsAt || null,
-                String(req.admin.id)
+                String(req.admin.id),
+                registrationRequired ? 1 : 0
             ]
         );
 
@@ -886,6 +1135,8 @@ exports.createActivity = async (req, res) => {
 
             data: {
                 id: result.insertId,
+                eventId: normalizedEventId,
+                requiresRegistration: registrationRequired,
                 title: title.trim(),
                 coins,
                 qrToken
@@ -1178,6 +1429,8 @@ exports.adminActivities = async (req, res) => {
             `
             SELECT
                 a.id,
+                a.event_id AS eventId,
+                a.requires_registration AS requiresRegistration,
                 a.title,
                 a.description,
                 a.coins,
@@ -1211,6 +1464,8 @@ exports.adminActivities = async (req, res) => {
             data: rows.map((r) => ({
                 ...r,
                 coins: Number(r.coins),
+                eventId: r.eventId == null ? null : Number(r.eventId),
+                requiresRegistration: Boolean(r.requiresRegistration),
                 claims: Number(r.claims),
                 coinsDistributed: Number(r.coinsDistributed)
             }))

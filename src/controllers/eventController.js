@@ -1,9 +1,7 @@
-
 const db = require("../config/db");
 const crypto = require("crypto");
 
-// Resolve the logged-in participant.
-// Existing auth middleware must populate req.user.
+// Resolve the logged-in participant. The auth middleware must populate req.user.
 async function getParticipant(req) {
     const user = req.user;
 
@@ -11,25 +9,41 @@ async function getParticipant(req) {
         throw new Error("UNAUTHORIZED");
     }
 
+    const identity = user.jamiaNo || String(user.id);
+    const numericId = Number.isFinite(Number(user.id)) ? Number(user.id) : 0;
+
     const [rows] = await db.execute(
         `SELECT jamiaNo, name
          FROM students
          WHERE jamiaNo = ? OR id = ?
          ORDER BY (jamiaNo = ?) DESC
          LIMIT 1`,
-        [
-            user.jamiaNo || String(user.id),
-            Number.isFinite(Number(user.id)) ? Number(user.id) : 0,
-            user.jamiaNo || String(user.id)
-        ]
+        [identity, numericId, identity]
     );
 
-    if (!rows.length) {
-        throw new Error("PARTICIPANT_NOT_FOUND");
-    }
-
+    if (!rows.length) throw new Error("PARTICIPANT_NOT_FOUND");
     return rows[0];
 }
+
+const sendError = (res, error, fallback) => {
+    console.error(fallback, error);
+    const status = error.message === "UNAUTHORIZED"
+        ? 401
+        : error.message === "PARTICIPANT_NOT_FOUND"
+            ? 404
+            : error.status || 500;
+
+    return res.status(status).json({
+        success: false,
+        message: status === 401
+            ? "Authentication required"
+            : status === 404 && error.message === "PARTICIPANT_NOT_FOUND"
+                ? "Participant account not found"
+                : status === 500
+                    ? fallback
+                    : error.message
+    });
+};
 
 // GET /api/events
 exports.getEvents = async (req, res) => {
@@ -39,10 +53,7 @@ exports.getEvents = async (req, res) => {
         const [events] = await db.execute(
             `SELECT
                 e.*,
-                CASE
-                    WHEN r.id IS NOT NULL THEN 1
-                    ELSE 0
-                END AS isRegistered,
+                CASE WHEN r.id IS NOT NULL THEN 1 ELSE 0 END AS isRegistered,
                 r.registration_code AS registrationCode
              FROM events e
              LEFT JOIN event_registrations r
@@ -54,20 +65,9 @@ exports.getEvents = async (req, res) => {
             [participant.jamiaNo]
         );
 
-        res.json({
-            success: true,
-            events
-        });
+        return res.json({ success: true, events });
     } catch (error) {
-        console.error("Get events:", error);
-
-        res.status(error.message === "UNAUTHORIZED" ? 401 : 500)
-            .json({
-                success: false,
-                message: error.message === "UNAUTHORIZED"
-                    ? "Authentication required"
-                    : "Failed to fetch events"
-            });
+        return sendError(res, error, "Failed to fetch events");
     }
 };
 
@@ -75,14 +75,16 @@ exports.getEvents = async (req, res) => {
 exports.getEventDetails = async (req, res) => {
     try {
         const participant = await getParticipant(req);
+        const eventId = Number(req.params.id);
+
+        if (!Number.isSafeInteger(eventId) || eventId <= 0) {
+            return res.status(400).json({ success: false, message: "Invalid event ID" });
+        }
 
         const [rows] = await db.execute(
             `SELECT
                 e.*,
-                CASE
-                    WHEN r.id IS NOT NULL THEN 1
-                    ELSE 0
-                END AS isRegistered,
+                CASE WHEN r.id IS NOT NULL THEN 1 ELSE 0 END AS isRegistered,
                 r.registration_code AS registrationCode
              FROM events e
              LEFT JOIN event_registrations r
@@ -91,124 +93,120 @@ exports.getEventDetails = async (req, res) => {
                 AND r.status = 'registered'
              WHERE e.id = ? AND e.status = 'published'
              LIMIT 1`,
-            [participant.jamiaNo, req.params.id]
+            [participant.jamiaNo, eventId]
         );
 
         if (!rows.length) {
-            return res.status(404).json({
-                success: false,
-                message: "Event not found"
-            });
+            return res.status(404).json({ success: false, message: "Event not found" });
         }
 
-        res.json({
-            success: true,
-            event: rows[0]
-        });
+        return res.json({ success: true, event: rows[0] });
     } catch (error) {
-        console.error("Event details:", error);
-        res.status(500).json({
-            success: false,
-            message: "Failed to fetch event"
-        });
+        return sendError(res, error, "Failed to fetch event");
     }
 };
 
 // POST /api/events/:id/register
 exports.registerEvent = async (req, res) => {
+    let conn;
+    let transactionStarted = false;
+
     try {
         const participant = await getParticipant(req);
         const eventId = Number(req.params.id);
 
-        if (!Number.isInteger(eventId) || eventId <= 0) {
-            return res.status(400).json({
-                success: false,
-                message: "Invalid event ID"
-            });
+        if (!Number.isSafeInteger(eventId) || eventId <= 0) {
+            return res.status(400).json({ success: false, message: "Invalid event ID" });
         }
 
-        const [events] = await db.execute(
+        conn = await db.getConnection();
+        await conn.beginTransaction();
+        transactionStarted = true;
+
+        // Lock the event row so concurrent registration attempts for this
+        // event are serialized even if a unique composite index is absent.
+        const [events] = await conn.execute(
             `SELECT id FROM events
              WHERE id = ? AND status = 'published'
-             LIMIT 1`,
+             LIMIT 1 FOR UPDATE`,
             [eventId]
         );
 
         if (!events.length) {
-            return res.status(404).json({
-                success: false,
-                message: "Event is not available"
-            });
+            await conn.rollback();
+            transactionStarted = false;
+            return res.status(404).json({ success: false, message: "Event is not available" });
         }
 
-        const [existing] = await db.execute(
-            `SELECT id, registration_code
+        const [existing] = await conn.execute(
+            `SELECT id, registration_code, status
              FROM event_registrations
-             WHERE event_id = ?
-             AND jamiaNo = ?
-             LIMIT 1`,
+             WHERE event_id = ? AND jamiaNo = ?
+             LIMIT 1 FOR UPDATE`,
             [eventId, participant.jamiaNo]
         );
 
         if (existing.length) {
-            if (existing[0].status === "cancelled") {
-                await db.execute(
-                    `UPDATE event_registrations
-                     SET status = 'registered',
-                         registered_at = CURRENT_TIMESTAMP
-                     WHERE id = ?`,
-                    [existing[0].id]
-                );
-            } else {
+            const registration = existing[0];
+
+            if (registration.status !== "cancelled") {
+                await conn.rollback();
+                transactionStarted = false;
                 return res.status(409).json({
                     success: false,
                     message: "You are already registered for this event",
-                    registrationCode: existing[0].registration_code
+                    registrationCode: registration.registration_code
                 });
             }
+
+            await conn.execute(
+                `UPDATE event_registrations
+                 SET status = 'registered', registered_at = CURRENT_TIMESTAMP
+                 WHERE id = ?`,
+                [registration.id]
+            );
+
+            await conn.commit();
+            transactionStarted = false;
 
             return res.json({
                 success: true,
                 message: "Registration successful",
-                registrationCode: existing[0].registration_code
+                registrationCode: registration.registration_code
             });
         }
 
-        const registrationCode =
-            "RDV26-" + crypto.randomBytes(6).toString("hex").toUpperCase();
+        const registrationCode = "RDV26-" + crypto.randomBytes(6).toString("hex").toUpperCase();
 
-        await db.execute(
+        await conn.execute(
             `INSERT INTO event_registrations
              (event_id, jamiaNo, registration_code)
              VALUES (?, ?, ?)`,
             [eventId, participant.jamiaNo, registrationCode]
         );
 
-        res.status(201).json({
+        await conn.commit();
+        transactionStarted = false;
+
+        return res.status(201).json({
             success: true,
             message: "Registration successful",
             registrationCode
         });
-
     } catch (error) {
-        console.error("Register event:", error);
-
-        if (error.code === "ER_DUP_ENTRY") {
-            return res.status(409).json({
-                success: false,
-                message: "You are already registered"
-            });
+        if (transactionStarted && conn) {
+            try { await conn.rollback(); } catch (rollbackError) {
+                console.error("Registration rollback:", rollbackError);
+            }
         }
 
-        res.status(
-            error.message === "UNAUTHORIZED" ? 401 :
-                error.message === "PARTICIPANT_NOT_FOUND" ? 404 : 500
-        ).json({
-            success: false,
-            message: error.message === "PARTICIPANT_NOT_FOUND"
-                ? "Participant account not found"
-                : "Registration failed"
-        });
+        if (error.code === "ER_DUP_ENTRY") {
+            return res.status(409).json({ success: false, message: "You are already registered" });
+        }
+
+        return sendError(res, error, "Registration failed");
+    } finally {
+        if (conn) conn.release();
     }
 };
 
@@ -216,7 +214,6 @@ exports.registerEvent = async (req, res) => {
 exports.getMyRegistrations = async (req, res) => {
     try {
         const participant = await getParticipant(req);
-
         const [registrations] = await db.execute(
             `SELECT
                 r.id AS registrationId,
@@ -231,16 +228,9 @@ exports.getMyRegistrations = async (req, res) => {
             [participant.jamiaNo]
         );
 
-        res.json({
-            success: true,
-            registrations
-        });
+        return res.json({ success: true, registrations });
     } catch (error) {
-        console.error("My registrations:", error);
-        res.status(500).json({
-            success: false,
-            message: "Failed to fetch registrations"
-        });
+        return sendError(res, error, "Failed to fetch registrations");
     }
 };
 
@@ -248,32 +238,27 @@ exports.getMyRegistrations = async (req, res) => {
 exports.cancelRegistration = async (req, res) => {
     try {
         const participant = await getParticipant(req);
+        const eventId = Number(req.params.id);
+
+        if (!Number.isSafeInteger(eventId) || eventId <= 0) {
+            return res.status(400).json({ success: false, message: "Invalid event ID" });
+        }
 
         const [result] = await db.execute(
             `UPDATE event_registrations
              SET status = 'cancelled'
              WHERE event_id = ?
-             AND jamiaNo = ?
-             AND status = 'registered'`,
-            [req.params.id, participant.jamiaNo]
+               AND jamiaNo = ?
+               AND status = 'registered'`,
+            [eventId, participant.jamiaNo]
         );
 
         if (!result.affectedRows) {
-            return res.status(404).json({
-                success: false,
-                message: "Active registration not found"
-            });
+            return res.status(404).json({ success: false, message: "Active registration not found" });
         }
 
-        res.json({
-            success: true,
-            message: "Registration cancelled"
-        });
+        return res.json({ success: true, message: "Registration cancelled" });
     } catch (error) {
-        console.error("Cancel registration:", error);
-        res.status(500).json({
-            success: false,
-            message: "Unable to cancel registration"
-        });
+        return sendError(res, error, "Unable to cancel registration");
     }
 };

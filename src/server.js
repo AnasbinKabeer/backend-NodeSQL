@@ -44,6 +44,7 @@ app.use("/api/glocal", glocaRoutes)
 
 
 app.use("/api/events", eventRoutes);
+app.use("/api/admin/events", require("./routes/adminEvents.routes"));
 
 app.use("/api/schedule", require("./routes/schedule.routes"));
 
