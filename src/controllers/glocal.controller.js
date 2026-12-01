@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const db = require("../config/db");
+const { sendPushNotifications } = require("../services/notification.service");
 
 // ==========================================
 // HELPERS
@@ -21,6 +22,12 @@ const validPositive = (value) =>
 
 const fail = (message, status = 400) =>
     Object.assign(new Error(message), { status });
+
+const normalizeAdminRole = (role) =>
+    typeof role === "string" ? role.toLowerCase().replace(/[^a-z]/g, "") : "";
+
+const hasAdminRole = (req, allowedRoles) =>
+    allowedRoles.includes(normalizeAdminRole(req.admin?.role));
 
 // Decode a participant-card QR. Supports the Base64 JamiaNo format
 // and plain JamiaNo values for backward compatibility.
@@ -404,6 +411,19 @@ exports.claimCoins = async (req, res) => {
 
             if (!wallet || wallet.status !== "active") {
                 throw fail("Wallet is blocked", 403);
+            }
+
+            if (options.rejectDuplicateReason) {
+                const [existingAwards] = await conn.execute(
+                    `SELECT id
+                     FROM glocal_transactions
+                     WHERE jamia_no = ? AND type = 'adjustment' AND description = ?
+                     LIMIT 1`,
+                    [studentJamiaNo, options.rejectDuplicateReason]
+                );
+                if (existingAwards.length) {
+                    throw fail("This student has already received this place award for this competition", 409);
+                }
             }
 
             const amount = Number(activity.coins);
@@ -1211,8 +1231,15 @@ exports.regenerateActivityQR = async (req, res) => {
 // POST /api/glocal/admin/adjust
 // ==========================================
 
-exports.adjustWallet = async (req, res) => {
+exports.adjustWallet = async (req, res, allowedRoles = ["superadmin"], options = {}) => {
     try {
+        if (!hasAdminRole(req, allowedRoles)) {
+            return res.status(403).json({
+                success: false,
+                message: "You do not have permission to adjust student wallets",
+            });
+        }
+
         const {
             jamiaNo,
             amount,
@@ -1237,7 +1264,7 @@ exports.adjustWallet = async (req, res) => {
             // Verify student
             const [students] = await conn.execute(
                 `
-                SELECT jamiaNo
+                SELECT id, jamiaNo
                 FROM students
                 WHERE jamiaNo = ?
                 LIMIT 1
@@ -1250,6 +1277,7 @@ exports.adjustWallet = async (req, res) => {
             }
 
             const studentJamiaNo = students[0].jamiaNo;
+            const studentId = students[0].id;
 
             await ensureWallet(conn, studentJamiaNo);
 
@@ -1328,26 +1356,157 @@ exports.adjustWallet = async (req, res) => {
                 ]
             );
 
+            if (options.notification) {
+                await conn.execute(
+                    `INSERT INTO notifications (user_id, type, title, body, data)
+                     VALUES (?, ?, ?, ?, ?)`,
+                    [
+                        studentId,
+                        options.notification.type,
+                        options.notification.title,
+                        options.notification.body,
+                        JSON.stringify(options.notification.data || {}),
+                    ]
+                );
+            }
+
             return {
                 reference: ref,
                 jamiaNo: studentJamiaNo,
                 adjustment: amount,
-                balance: after
+                balance: after,
+                studentId,
             };
         });
+
+        let pushAccepted = 0;
+        let pushDevices = 0;
+        if (options.notification) {
+            try {
+                const [devices] = await db.execute(
+                    `SELECT DISTINCT push_token
+                     FROM device_push_tokens
+                     WHERE user_id = ? AND is_active = TRUE`,
+                    [result.studentId]
+                );
+                const tokens = [...new Set(devices.map((device) => device.push_token))];
+                pushDevices = tokens.length;
+                if (tokens.length) {
+                    const pushResult = await sendPushNotifications(
+                        tokens,
+                        options.notification.title,
+                        options.notification.body,
+                        options.notification.data || {}
+                    );
+                    pushAccepted = pushResult.tickets.filter((ticket) => ticket.status === "ok").length;
+                }
+            } catch (notificationError) {
+                console.error("Award push notification failed:", notificationError);
+            }
+        }
+
+        if (options.returnResult) {
+            return { ...result, pushAccepted, pushDevices };
+        }
+
+        const { studentId: _studentId, ...publicResult } = result;
 
         return res.json({
             success: true,
             message: "Wallet adjusted successfully",
-            data: result
+            data: publicResult
         });
 
     } catch (err) {
+        if (options.returnResult) throw err;
         return errorResponse(
             res,
             err,
             "adjustWallet"
         );
+    }
+};
+
+// ==========================================
+// COMPETITION WINNER AWARDS
+// ==========================================
+
+exports.searchAwardStudents = async (req, res) => {
+    try {
+        if (!hasAdminRole(req, ["glocaladmin", "superadmin"])) {
+            return res.status(403).json({ success: false, message: "You do not have permission to award students" });
+        }
+
+        const search = String(req.query.search || "").trim();
+        if (search.length < 2) {
+            return res.status(400).json({ success: false, message: "Enter at least two characters to search" });
+        }
+
+        const like = `%${search}%`;
+        const [students] = await db.execute(
+            `SELECT jamiaNo, name
+             FROM students
+             WHERE jamiaNo LIKE ? OR name LIKE ?
+             ORDER BY name ASC
+             LIMIT 50`,
+            [like, like]
+        );
+
+        return res.json({ success: true, data: students });
+    } catch (err) {
+        console.error("searchAwardStudents:", err);
+        return res.status(500).json({ success: false, message: "Unable to search students" });
+    }
+};
+
+exports.awardCompetitionWinner = async (req, res) => {
+    try {
+        if (!hasAdminRole(req, ["glocaladmin", "superadmin"])) {
+            return res.status(403).json({ success: false, message: "You do not have permission to award students" });
+        }
+
+        const jamiaNo = typeof req.body?.jamiaNo === "string" ? req.body.jamiaNo.trim() : "";
+        const competition = typeof req.body?.competition === "string" ? req.body.competition.trim() : "";
+        const place = typeof req.body?.place === "string" ? req.body.place.toLowerCase() : "";
+        const pointsByPlace = { first: 80, second: 50, third: 30 };
+        const amount = pointsByPlace[place];
+
+        if (!jamiaNo || !amount || !competition || competition.length > 120) {
+            return res.status(400).json({
+                success: false,
+                message: "Student, competition name (up to 120 characters), and a first, second, or third place are required",
+            });
+        }
+
+        const placeLabel = place.charAt(0).toUpperCase() + place.slice(1);
+        const reason = `Rendezvous award: ${competition} — ${placeLabel} place`;
+        req.body = { jamiaNo, amount, reason };
+        const notification = {
+            type: "points",
+            title: "Glocal Points Awarded",
+            body: `Congratulations! You earned ${amount} Glocal Points for placing ${placeLabel.toLowerCase()} in ${competition}.`,
+            data: {
+                type: "points",
+                route: "/glocal",
+                amount,
+                place,
+                competition,
+            },
+        };
+        const awardResult = await exports.adjustWallet(
+            req,
+            res,
+            ["glocaladmin", "superadmin"],
+            { notification, returnResult: true, rejectDuplicateReason: reason }
+        );
+        const { studentId: _studentId, ...publicResult } = awardResult;
+        return res.json({
+            success: true,
+            message: "Award points and notification created",
+            data: publicResult,
+        });
+    } catch (err) {
+        return errorResponse(res, err, "awardCompetitionWinner");
     }
 };
 
