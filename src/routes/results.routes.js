@@ -4,6 +4,7 @@ const pool = require("../config/db");
 
 const router = express.Router();
 const MAX_CLOCK_SKEW_SECONDS = 5 * 60;
+const WEBHOOK_SOURCE = "eventpro-home";
 const TYPES = {
     "/program-result.php": "program-result",
     "/team-leaderboard.php": "team-leaderboard",
@@ -104,7 +105,7 @@ router.post(["/program-result.php", "/team-leaderboard.php"], async (req, res) =
         || event.type !== expectedType || !validData(expectedType, event.entity, event.data)) {
         return sendError(res, 400, "Invalid event payload or endpoint/type mismatch");
     }
-    if (event.source !== process.env.RESULTS_WEBHOOK_SOURCE) {
+    if (event.source !== WEBHOOK_SOURCE) {
         return sendError(res, 403, "Unauthorized event source");
     }
     try {
@@ -133,7 +134,7 @@ router.get("/snapshots.php", async (req, res) => {
     try {
         const [rows] = await pool.execute(
             `SELECT payload FROM ${table} WHERE source = ? AND ${entityColumn} = ? LIMIT 1`,
-            [process.env.RESULTS_WEBHOOK_SOURCE, entity],
+            [WEBHOOK_SOURCE, entity],
         );
         const data = rows.length
             ? [typeof rows[0].payload === "string" ? JSON.parse(rows[0].payload) : rows[0].payload]

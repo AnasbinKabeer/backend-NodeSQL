@@ -6,17 +6,17 @@ The webhook receiver is mounted in the existing Express server and uses the exis
 
 ### Endpoint paths
 
-Configure the primary project with these paths on the existing NodeSql HTTPS API host:
+Configure the primary project with these URLs on the NodeSql Hostinger HTTPS host:
 
 ```text
-POST https://<nodesql-api-host>/program-result.php
-POST https://<nodesql-api-host>/team-leaderboard.php
-GET  https://<nodesql-api-host>/snapshots.php?type=program-result&entity=32
-GET  https://<nodesql-api-host>/snapshots.php?type=team-leaderboard&entity=junior
-GET  https://<nodesql-api-host>/snapshots.php?type=team-leaderboard&entity=all
+POST https://brilliant-powderblue-gazelle-79.hostingersite.com/program-result.php
+POST https://brilliant-powderblue-gazelle-79.hostingersite.com/team-leaderboard.php
+GET  https://brilliant-powderblue-gazelle-79.hostingersite.com/snapshots.php?type=program-result&entity=32
+GET  https://brilliant-powderblue-gazelle-79.hostingersite.com/snapshots.php?type=team-leaderboard&entity=junior
+GET  https://brilliant-powderblue-gazelle-79.hostingersite.com/snapshots.php?type=team-leaderboard&entity=all
 ```
 
-Replace `<nodesql-api-host>` with the existing NodeSql HTTPS hostname. The route paths are exact; no `/api` prefix is used.
+The route paths are exact; no `/api` prefix is used.
 
 ### Database setup
 
@@ -30,10 +30,9 @@ This creates `program_result_snapshots` and `team_leaderboard_snapshots`. Both t
 
 ### Webhook configuration
 
-Set the source and secret on the existing NodeSql server. The database continues to use the existing `DB_*` settings. Keep the webhook secret in the hosting environment/secret manager, never in source control or a public directory:
+The receiver allows the source value `eventpro-home`. Set the webhook secret on the existing NodeSql server. The database continues to use the existing `DB_*` settings. Keep the webhook secret in the hosting environment/secret manager, never in source control or a public directory:
 
 ```text
-RESULTS_WEBHOOK_SOURCE=eventpro-home
 RESULTS_WEBHOOK_SECRET=<random secret of at least 32 characters>
 ```
 
