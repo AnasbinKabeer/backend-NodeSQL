@@ -12,6 +12,7 @@ Configure the primary project with these URLs on the NodeSql Hostinger HTTPS hos
 POST https://brilliant-powderblue-gazelle-79.hostingersite.com/program-result.php
 POST https://brilliant-powderblue-gazelle-79.hostingersite.com/team-leaderboard.php
 GET  https://brilliant-powderblue-gazelle-79.hostingersite.com/snapshots.php?type=program-result&entity=32
+GET  https://brilliant-powderblue-gazelle-79.hostingersite.com/snapshots.php?type=program-result
 GET  https://brilliant-powderblue-gazelle-79.hostingersite.com/snapshots.php?type=team-leaderboard&entity=junior
 GET  https://brilliant-powderblue-gazelle-79.hostingersite.com/snapshots.php?type=team-leaderboard&entity=all
 ```
@@ -40,11 +41,15 @@ Generate a secret locally with `node -e "console.log(require('node:crypto').rand
 
 ### Payload and delivery behavior
 
-The program endpoint accepts `type: "program-result"`; the leaderboard endpoint accepts `type: "team-leaderboard"`. Both validate the envelope and snapshot fields, enforce the configured source, and store the complete `data` object. Program snapshots are keyed by `(source, program_id)` in `program_result_snapshots`; leaderboard snapshots are keyed by `(source, category)` in `team_leaderboard_snapshots`. Program `jamiaNo` values must be strings. Supplied ranks, ties, points, Unicode, and empty arrays are preserved; results are not calculated or merged.
+The program endpoint accepts `type: "program-result"`; the leaderboard endpoint accepts `type: "team-leaderboard"`. Both validate the envelope and snapshot fields, accept the `eventpro-home` source, and store the complete `data` object. Program snapshots are keyed by `(source, program_id)` in `program_result_snapshots`; leaderboard snapshots are keyed by `(source, category)` in `team_leaderboard_snapshots`. Program `jamiaNo` values must be strings. Supplied ranks, ties, points, Unicode, and empty arrays are preserved; results are not calculated or merged. A program-results read with no `entity` lists every row from `programs`, left-joined to its optional snapshot, regardless of program status. Programs without a result snapshot are returned with an empty `result` array.
 
 Each write uses a MySQL transaction and locks the matching snapshot row. Versions are compared as unsigned integers; only a strictly newer version replaces the snapshot. Duplicate or stale deliveries return `{"success":true,"applied":false}`. Applied updates return `{"success":true,"applied":true}` only after commit. Storage errors return HTTP 500. Public reads use the NodeSql database and return the stored snapshot in `data`, or `data: []` before the first delivery. Successful reads include `Cache-Control: public, max-age=60`; errors are not cached.
 
-Expected status codes: 400 malformed/invalid request, 401 bad signature or timestamp, 403 unconfigured source, 405 unsupported method, and 500 configuration or storage failure.
+Expected status codes: 400 malformed/invalid request, 401 bad signature or timestamp, 403 unauthorized source, 405 unsupported method, and 500 configuration or storage failure.
+
+### Troubleshooting a 500 configuration response
+
+`{"success":false,"error":"Webhook receiver is not configured"}` means the Node.js process does not have `RESULTS_WEBHOOK_SECRET` loaded, or its value is shorter than 32 characters. Add the shared secret to the Hostinger Node.js application's environment variables and restart that application. The accepted source is fixed to `eventpro-home`; no `RESULTS_WEBHOOK_SOURCE` variable is needed. A database connection or table error is reported separately as `Snapshot storage failed`.
 
 Deploy with the existing `npm start` command. The receiver uses NodeSql's existing Express process, MySQL pool, and database.
 

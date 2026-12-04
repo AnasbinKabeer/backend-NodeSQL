@@ -126,9 +126,39 @@ router.post(["/program-result.php", "/team-leaderboard.php"], async (req, res) =
 
 router.get("/snapshots.php", async (req, res) => {
     const { type, entity } = req.query;
-    if (!["program-result", "team-leaderboard"].includes(type)
-        || typeof entity !== "string" || entity.length < 1 || entity.length > 128) {
-        return sendError(res, 400, "type and entity are required");
+    if (!Object.hasOwn(SNAPSHOT_TABLES, type)) {
+        return sendError(res, 400, "A valid type is required");
+    }
+    if (type === "program-result" && entity === undefined) {
+        try {
+            const [rows] = await pool.execute(
+                `SELECT p.id, p.name, p.category, p.status, s.payload
+                 FROM programs AS p
+                 LEFT JOIN program_result_snapshots AS s
+                   ON s.source = ? AND s.program_id = CAST(p.id AS CHAR)
+                 ORDER BY p.id DESC`,
+                [WEBHOOK_SOURCE],
+            );
+            const data = rows.map((row) => {
+                const snapshot = row.payload
+                    ? typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload
+                    : null;
+                return {
+                    id: row.id,
+                    name: row.name,
+                    category: row.category,
+                    status: row.status,
+                    result: snapshot?.result ?? [],
+                };
+            });
+            return res.set("Cache-Control", "public, max-age=60").json({ success: true, data });
+        } catch (error) {
+            console.error("Results snapshot list failed:", error.message);
+            return sendError(res, 500, "Snapshot read failed");
+        }
+    }
+    if (typeof entity !== "string" || entity.length < 1 || entity.length > 128) {
+        return sendError(res, 400, "entity is required");
     }
     const { table, entityColumn } = SNAPSHOT_TABLES[type];
     try {
