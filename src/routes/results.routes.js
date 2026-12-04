@@ -1,12 +1,16 @@
 const crypto = require("node:crypto");
 const express = require("express");
-const pool = require("../config/resultsDb");
+const pool = require("../config/db");
 
 const router = express.Router();
 const MAX_CLOCK_SKEW_SECONDS = 5 * 60;
 const TYPES = {
     "/program-result.php": "program-result",
     "/team-leaderboard.php": "team-leaderboard",
+};
+const SNAPSHOT_TABLES = {
+    "program-result": { table: "program_result_snapshots", entityColumn: "program_id" },
+    "team-leaderboard": { table: "team_leaderboard_snapshots", entityColumn: "category" },
 };
 
 function sendError(res, status, error) {
@@ -46,14 +50,15 @@ function verifyRequest(req) {
 }
 
 async function applySnapshot(event) {
+    const { table, entityColumn } = SNAPSHOT_TABLES[event.type];
     for (let attempt = 0; attempt < 3; attempt += 1) {
         const connection = await pool.getConnection();
         try {
             await connection.beginTransaction();
             const [rows] = await connection.execute(
-                `SELECT version FROM result_snapshots
-                 WHERE source = ? AND type = ? AND entity = ? FOR UPDATE`,
-                [event.source, event.type, event.entity],
+                `SELECT version FROM ${table}
+                 WHERE source = ? AND ${entityColumn} = ? FOR UPDATE`,
+                [event.source, event.entity],
             );
 
             if (rows.length && BigInt(event.version) <= BigInt(rows[0].version)) {
@@ -62,11 +67,11 @@ async function applySnapshot(event) {
             }
 
             await connection.execute(
-                `INSERT INTO result_snapshots (source, type, entity, event_id, version, payload)
-                 VALUES (?, ?, ?, ?, ?, ?)
+                `INSERT INTO ${table} (source, ${entityColumn}, event_id, version, payload)
+                 VALUES (?, ?, ?, ?, ?)
                  ON DUPLICATE KEY UPDATE event_id = VALUES(event_id), version = VALUES(version),
                      payload = VALUES(payload), updated_at = CURRENT_TIMESTAMP(3)`,
-                [event.source, event.type, event.entity, event.id, event.version, JSON.stringify(event.data)],
+                [event.source, event.entity, event.id, event.version, JSON.stringify(event.data)],
             );
             await connection.commit();
             return true;
@@ -103,6 +108,7 @@ router.post(["/program-result.php", "/team-leaderboard.php"], async (req, res) =
         return sendError(res, 403, "Unauthorized event source");
     }
     try {
+        if (!req.is("application/json")) return sendError(res, 400, "Expected application/json request body");
         if (!verifyRequest(req)) return sendError(res, 401, "Invalid webhook signature or timestamp");
     } catch (_) {
         return sendError(res, 500, "Webhook receiver is not configured");
@@ -123,10 +129,11 @@ router.get("/snapshots.php", async (req, res) => {
         || typeof entity !== "string" || entity.length < 1 || entity.length > 128) {
         return sendError(res, 400, "type and entity are required");
     }
+    const { table, entityColumn } = SNAPSHOT_TABLES[type];
     try {
         const [rows] = await pool.execute(
-            `SELECT payload FROM result_snapshots WHERE source = ? AND type = ? AND entity = ? LIMIT 1`,
-            [process.env.RESULTS_WEBHOOK_SOURCE, type, entity],
+            `SELECT payload FROM ${table} WHERE source = ? AND ${entityColumn} = ? LIMIT 1`,
+            [process.env.RESULTS_WEBHOOK_SOURCE, entity],
         );
         const data = rows.length
             ? [typeof rows[0].payload === "string" ? JSON.parse(rows[0].payload) : rows[0].payload]

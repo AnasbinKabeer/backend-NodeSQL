@@ -2,57 +2,52 @@
 
 ## Eventpro Home results receiver
 
-The results service is a separate Express entry point and uses only the secondary MySQL database configured with `RESULTS_DB_*`. Start it independently with `npm run start:results` (or `npm run dev:results` locally). It does not import or connect to the primary application database. Deploy it as its own process/service with HTTPS termination at the hosting proxy and a persistent network path to the secondary database.
+The webhook receiver is mounted in the existing Express server and uses the existing NodeSql MySQL connection (`DB_*`). It stores program results and team leaderboards in separate tables in that same database. No new database or server process is required.
 
 ### Endpoint paths
 
-Configure the primary project with these paths on the HTTPS origin assigned to the results service:
+Configure the primary project with these paths on the existing NodeSql HTTPS API host:
 
 ```text
-POST https://<results-service-host>/program-result.php
-POST https://<results-service-host>/team-leaderboard.php
-GET  https://<results-service-host>/snapshots.php?type=program-result&entity=32
-GET  https://<results-service-host>/snapshots.php?type=team-leaderboard&entity=junior
-GET  https://<results-service-host>/snapshots.php?type=team-leaderboard&entity=all
+POST https://<nodesql-api-host>/program-result.php
+POST https://<nodesql-api-host>/team-leaderboard.php
+GET  https://<nodesql-api-host>/snapshots.php?type=program-result&entity=32
+GET  https://<nodesql-api-host>/snapshots.php?type=team-leaderboard&entity=junior
+GET  https://<nodesql-api-host>/snapshots.php?type=team-leaderboard&entity=all
 ```
 
-The repository does not define a deployed domain name, so replace `<results-service-host>` with the HTTPS hostname assigned by the deployment platform. The route paths are exact; no `/api` prefix is used.
+Replace `<nodesql-api-host>` with the existing NodeSql HTTPS hostname. The route paths are exact; no `/api` prefix is used.
 
-### Secondary database setup
+### Database setup
 
-Create a separate database and user for results storage. Grant that user only the privileges needed on the secondary database (SELECT, INSERT, UPDATE). Apply the schema as that database's administrator:
+Apply the schema to the existing database configured by `DB_NAME`:
 
 ```sh
-mysql -h "$RESULTS_DB_HOST" -u "$RESULTS_DB_USER" -p "$RESULTS_DB_NAME" < migrations/2026-12-04-result-snapshots.sql
+mysql -h "$DB_HOST" -u "$DB_USER" -p "$DB_NAME" < migrations/2026-12-04-published-results.sql
 ```
 
-Set these environment variables on the results service only. Keep credentials and the shared secret in the host's secret manager/environment configuration, never in source control or a public directory:
+This creates `program_result_snapshots` and `team_leaderboard_snapshots`. Both tables have a unique key per source and program/category. They store event ID, numeric version, full JSON snapshot, and update timestamp.
+
+### Webhook configuration
+
+Set the source and secret on the existing NodeSql server. The database continues to use the existing `DB_*` settings. Keep the webhook secret in the hosting environment/secret manager, never in source control or a public directory:
 
 ```text
-RESULTS_DB_HOST=<secondary database host>
-RESULTS_DB_PORT=3306
-RESULTS_DB_USER=<dedicated secondary database user>
-RESULTS_DB_PASSWORD=<database password>
-RESULTS_DB_NAME=<secondary database name>
-RESULTS_DB_POOL_SIZE=10
 RESULTS_WEBHOOK_SOURCE=eventpro-home
 RESULTS_WEBHOOK_SECRET=<random secret of at least 32 characters>
-RESULTS_PORT=5001
 ```
 
-Generate a secret locally with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`, then configure the same value in the primary sender's secret store. Never log or commit it. The primary sender must sign `timestamp + "." + exact_raw_request_body` with HMAC-SHA256 and send the Unix timestamp and hex digest in `X-Webhook-Timestamp` and `X-Webhook-Signature`. Timestamps outside the five-minute window, invalid signatures, and payloads over 1 MB are rejected.
+Generate a secret locally with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`, then configure that same value in the primary sender's secret store. Never log or commit it. The primary sender signs `timestamp + "." + exact_raw_request_body` with HMAC-SHA256 and sends the Unix timestamp and hexadecimal digest in `X-Webhook-Timestamp` and `X-Webhook-Signature`. Timestamps outside the five-minute window, invalid signatures, and payloads over 1 MB are rejected.
 
 ### Payload and delivery behavior
 
-The program endpoint accepts `type: "program-result"`; the leaderboard endpoint accepts `type: "team-leaderboard"`. Both validate the envelope and snapshot fields, enforce the configured source, and store the whole `data` object keyed by `(source, type, entity)`. Program `jamiaNo` values must be strings. The service preserves supplied ranks, ties, points, Unicode, and empty arrays. It does not calculate or merge results.
+The program endpoint accepts `type: "program-result"`; the leaderboard endpoint accepts `type: "team-leaderboard"`. Both validate the envelope and snapshot fields, enforce the configured source, and store the complete `data` object. Program snapshots are keyed by `(source, program_id)` in `program_result_snapshots`; leaderboard snapshots are keyed by `(source, category)` in `team_leaderboard_snapshots`. Program `jamiaNo` values must be strings. Supplied ranks, ties, points, Unicode, and empty arrays are preserved; results are not calculated or merged.
 
-Each write uses a MySQL transaction and locks the matching snapshot row. Versions are compared as unsigned integers; only a strictly newer version replaces the snapshot. Duplicate or stale deliveries return `{"success":true,"applied":false}`. Applied updates return `{"success":true,"applied":true}` only after commit. Storage errors return HTTP 500. Public reads use only the secondary DB and return the snapshot in `data`, or `data: []` before the first delivery. Successful read responses include `Cache-Control: public, max-age=60`; errors are not cached.
+Each write uses a MySQL transaction and locks the matching snapshot row. Versions are compared as unsigned integers; only a strictly newer version replaces the snapshot. Duplicate or stale deliveries return `{"success":true,"applied":false}`. Applied updates return `{"success":true,"applied":true}` only after commit. Storage errors return HTTP 500. Public reads use the NodeSql database and return the stored snapshot in `data`, or `data: []` before the first delivery. Successful reads include `Cache-Control: public, max-age=60`; errors are not cached.
 
 Expected status codes: 400 malformed/invalid request, 401 bad signature or timestamp, 403 unconfigured source, 405 unsupported method, and 500 configuration or storage failure.
 
-### Run separately
-
-For an independent deployment, set the process start command to `npm run start:results`, configure only the `RESULTS_*` variables above, and route HTTPS traffic for the results hostname to this process. Do not point public result reads at the primary API service. The normal application remains available through `npm start` and its existing `DB_*` variables.
+Deploy with the existing `npm start` command. The receiver uses NodeSql's existing Express process, MySQL pool, and database.
 
 ## Local files
 

@@ -19,7 +19,12 @@ const app = express();
 
 // Middleware
 app.use(cors());
+app.use(
+    ["/program-result.php", "/team-leaderboard.php"],
+    express.raw({ type: () => true, limit: "1mb" })
+);
 app.use(express.json());
+app.use(require("./routes/results.routes"));
 
 
 // Root endpoint
@@ -55,6 +60,17 @@ app.use(
     // adminMiddleware,
     adminLiveRoutes
 );
+
+app.use((error, req, res, next) => {
+    if (error?.type === "entity.too.large") {
+        return res.status(400).json({ success: false, error: "Request body exceeds 1 MB" });
+    }
+    if (error instanceof SyntaxError && error.status === 400 && "body" in error) {
+        return res.status(400).json({ success: false, error: "Invalid JSON body" });
+    }
+    console.error("Request parsing failed:", error?.message || "Unknown error");
+    return res.status(500).json({ success: false, error: "Internal server error" });
+});
 
 // Start server
 const PORT = process.env.PORT || 5000;
