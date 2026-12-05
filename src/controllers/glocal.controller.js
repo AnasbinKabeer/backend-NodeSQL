@@ -13,27 +13,6 @@ const hash = (value) =>
 
 const reference = () => `GC-${crypto.randomUUID()}`;
 
-const GLocalVenueRadiusMeters = 5;
-const EARTH_RADIUS_METERS = 6371000;
-
-const validCoordinate = (latitude, longitude) =>
-    Number.isFinite(latitude) &&
-    Number.isFinite(longitude) &&
-    latitude >= -90 && latitude <= 90 &&
-    longitude >= -180 && longitude <= 180;
-
-// Keep the venue distance calculation on the server so every claim uses the same fence.
-const distanceInMeters = (first, second) => {
-    const radians = (degrees) => degrees * Math.PI / 180;
-    const latitudeDelta = radians(second.latitude - first.latitude);
-    const longitudeDelta = radians(second.longitude - first.longitude);
-    const value = Math.sin(latitudeDelta / 2) ** 2 +
-        Math.cos(radians(first.latitude)) * Math.cos(radians(second.latitude)) *
-        Math.sin(longitudeDelta / 2) ** 2;
-
-    return 2 * EARTH_RADIUS_METERS * Math.asin(Math.sqrt(value));
-};
-
 const validToken = (value) =>
     typeof value === "string" &&
     /^[a-f0-9]{64}$/.test(value);
@@ -316,7 +295,7 @@ exports.getActivities = async (req, res) => {
 
 exports.claimCoins = async (req, res) => {
     try {
-        const { activityId, qrToken, latitude, longitude, accuracy } = req.body || {};
+        const { activityId, qrToken } = req.body || {};
 
         const id = Number(activityId);
 
@@ -375,27 +354,6 @@ exports.claimCoins = async (req, res) => {
             // Verify QR
             if (hash(qrToken) !== activity.qr_token_hash) {
                 throw fail("Invalid activity QR");
-            }
-
-            if (activity.venue_latitude == null || activity.venue_longitude == null) {
-                throw fail("The venue location has not been set yet. Please ask the organiser to add it.", 409);
-            }
-
-            if (!validCoordinate(latitude, longitude) || !Number.isFinite(accuracy) || accuracy < 0) {
-                throw fail("Unable to verify your location. Please enable precise location and scan again.", 400);
-            }
-
-            if (accuracy > GLocalVenueRadiusMeters) {
-                throw fail("Your location is not accurate enough yet. Turn on precise location, move to an open area, and scan again.", 403);
-            }
-
-            // A fixed QR can be shared, so only award points when the phone is inside the saved venue fence.
-            const venueDistance = distanceInMeters(
-                { latitude: Number(activity.venue_latitude), longitude: Number(activity.venue_longitude) },
-                { latitude: Number(latitude), longitude: Number(longitude) }
-            );
-            if (venueDistance > GLocalVenueRadiusMeters) {
-                throw fail("You are too far away from this venue. Please move closer to the QR code location and scan again.", 403);
             }
 
             // Registration is separate from coin claiming. A participant must
@@ -1006,8 +964,6 @@ exports.createActivity = async (req, res) => {
             coins,
             startsAt,
             endsAt,
-            venueLatitude,
-            venueLongitude,
             eventId,
             requiresRegistration = false
         } = req.body || {};
@@ -1057,15 +1013,6 @@ exports.createActivity = async (req, res) => {
             throw fail("End time must be after start time");
         }
 
-        const hasVenueLatitude = venueLatitude !== undefined && venueLatitude !== null && venueLatitude !== "";
-        const hasVenueLongitude = venueLongitude !== undefined && venueLongitude !== null && venueLongitude !== "";
-        if (hasVenueLatitude !== hasVenueLongitude) {
-            throw fail("Both venue coordinates are required");
-        }
-        if (hasVenueLatitude && !validCoordinate(Number(venueLatitude), Number(venueLongitude))) {
-            throw fail("Invalid venue coordinates");
-        }
-
         const normalizedEventId = eventId == null || eventId === ""
             ? null
             : Number(eventId);
@@ -1105,13 +1052,11 @@ exports.createActivity = async (req, res) => {
         qr_token_hash,
         starts_at,
         ends_at,
-        venue_latitude,
-        venue_longitude,
         status,
         created_by,
         requires_registration
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
     `,
             [
                 normalizedEventId,
@@ -1121,8 +1066,6 @@ exports.createActivity = async (req, res) => {
                 hash(qrToken),
                 startsAt || null,
                 endsAt || null,
-                hasVenueLatitude ? Number(venueLatitude) : null,
-                hasVenueLongitude ? Number(venueLongitude) : null,
                 String(req.admin.id),
                 registrationRequired ? 1 : 0
             ]
@@ -1138,8 +1081,6 @@ exports.createActivity = async (req, res) => {
                 requiresRegistration: registrationRequired,
                 title: title.trim(),
                 coins,
-                venueLatitude: hasVenueLatitude ? Number(venueLatitude) : null,
-                venueLongitude: hasVenueLongitude ? Number(venueLongitude) : null,
                 qrToken
             }
         });
@@ -1152,50 +1093,6 @@ exports.createActivity = async (req, res) => {
         );
     }
 };
-
-// Admins may capture the venue point during creation or add/update it later.
-exports.setActivityVenueLocation = async (req, res) => {
-    try {
-        const id = Number(req.params.id);
-        const { latitude, longitude } = req.body || {};
-        const clearLocation = latitude === null && longitude === null;
-        const hasBothCoordinates = latitude !== undefined && latitude !== null && longitude !== undefined && longitude !== null;
-
-        if (!validPositive(id)) throw fail("Invalid activity ID");
-        if (!clearLocation && !hasBothCoordinates) throw fail("Both venue coordinates are required");
-        if (!clearLocation && !validCoordinate(Number(latitude), Number(longitude))) {
-            throw fail("Enter valid venue coordinates");
-        }
-
-        const [result] = await db.execute(
-            `UPDATE glocal_activities
-             SET venue_latitude = ?, venue_longitude = ?
-             WHERE id = ?`,
-            [clearLocation ? null : Number(latitude), clearLocation ? null : Number(longitude), id]
-        );
-
-        if (result.affectedRows !== 1) {
-            const [activities] = await db.execute(
-                "SELECT id FROM glocal_activities WHERE id = ? LIMIT 1",
-                [id]
-            );
-            if (!activities.length) throw fail("Activity not found", 404);
-        }
-
-        return res.json({
-            success: true,
-            message: clearLocation ? "Venue location cleared" : "Venue location saved",
-            data: {
-                activityId: id,
-                venueLatitude: clearLocation ? null : Number(latitude),
-                venueLongitude: clearLocation ? null : Number(longitude),
-            },
-        });
-    } catch (err) {
-        return errorResponse(res, err, "setActivityVenueLocation");
-    }
-};
-
 
 // ==========================================
 // 9. ADMIN REGENERATE ACTIVITY QR
@@ -1767,8 +1664,6 @@ exports.adminActivities = async (req, res) => {
                 a.coins,
                 a.starts_at AS startsAt,
                 a.ends_at AS endsAt,
-                a.venue_latitude AS venueLatitude,
-                a.venue_longitude AS venueLongitude,
                 a.status,
                 a.created_at AS createdAt,
 
@@ -1798,8 +1693,6 @@ exports.adminActivities = async (req, res) => {
                 ...r,
                 coins: Number(r.coins),
                 eventId: r.eventId == null ? null : Number(r.eventId),
-                venueLatitude: r.venueLatitude == null ? null : Number(r.venueLatitude),
-                venueLongitude: r.venueLongitude == null ? null : Number(r.venueLongitude),
                 requiresRegistration: Boolean(r.requiresRegistration),
                 claims: Number(r.claims),
                 coinsDistributed: Number(r.coinsDistributed)
