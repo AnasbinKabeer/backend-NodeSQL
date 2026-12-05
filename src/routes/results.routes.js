@@ -1,6 +1,7 @@
 const crypto = require("node:crypto");
 const express = require("express");
 const pool = require("../config/db");
+const glocalController = require("../controllers/glocal.controller");
 
 const router = express.Router();
 const MAX_CLOCK_SKEW_SECONDS = 5 * 60;
@@ -57,14 +58,26 @@ async function applySnapshot(event) {
         try {
             await connection.beginTransaction();
             const [rows] = await connection.execute(
-                `SELECT version FROM ${table}
+                `SELECT version, payload FROM ${table}
                  WHERE source = ? AND ${entityColumn} = ? FOR UPDATE`,
                 [event.source, event.entity],
             );
 
             if (rows.length && BigInt(event.version) <= BigInt(rows[0].version)) {
                 await connection.commit();
-                return false;
+                return { applied: false, awarded: 0, corrected: 0, skippedParticipants: 0 };
+            }
+
+            let awardResult = { awarded: 0, corrected: 0, skippedParticipants: 0 };
+            if (event.type === "program-result") {
+                const previousData = rows.length
+                    ? typeof rows[0].payload === "string" ? JSON.parse(rows[0].payload) : rows[0].payload
+                    : null;
+                awardResult = await glocalController.reconcileWebhookIndividualResults(
+                    connection,
+                    event.data,
+                    previousData,
+                );
             }
 
             await connection.execute(
@@ -75,7 +88,7 @@ async function applySnapshot(event) {
                 [event.source, event.entity, event.id, event.version, JSON.stringify(event.data)],
             );
             await connection.commit();
-            return true;
+            return { applied: true, ...awardResult };
         } catch (error) {
             try { await connection.rollback(); } catch (_) { /* Preserve the storage error. */ }
             if (attempt < 2 && (error.code === "ER_LOCK_DEADLOCK" || error.code === "ER_LOCK_WAIT_TIMEOUT")) continue;
@@ -116,11 +129,11 @@ router.post(["/program-result.php", "/team-leaderboard.php"], async (req, res) =
     }
 
     try {
-        const applied = await applySnapshot(event);
-        return res.json({ success: true, applied });
+        const result = await applySnapshot(event);
+        return res.json({ success: true, ...result });
     } catch (error) {
-        console.error("Results snapshot persistence failed:", error.message);
-        return sendError(res, 500, "Snapshot storage failed");
+        console.error("Results webhook processing failed:", error.message);
+        return sendError(res, 500, "Results processing failed");
     }
 });
 

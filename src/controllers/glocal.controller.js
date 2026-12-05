@@ -1445,6 +1445,136 @@ exports.awardCompetitionWinner = async (req, res) => {
     }
 };
 
+exports.reconcileWebhookIndividualResults = async (conn, programData, previousData) => {
+    const programId = Number(programData?.id);
+    if (!Number.isSafeInteger(programId) || programId < 1 || !Array.isArray(programData?.result)) {
+        return { awarded: 0, corrected: 0, skippedParticipants: 0, skipped: true };
+    }
+
+    const [programRows] = await conn.execute(
+        `SELECT id, name, isGroup FROM programs WHERE id = ? LIMIT 1`,
+        [programId]
+    );
+
+    if (!programRows.length || Number(programRows[0].isGroup) !== 0) {
+        return { awarded: 0, corrected: 0, skippedParticipants: 0, skipped: true };
+    }
+
+    const pointsByRank = new Map([[1, 80], [2, 50], [3, 30]]);
+    const placeByRank = new Map([[1, "1st"], [2, "2nd"], [3, "3rd"]]);
+    const totalsFor = (rows) => {
+        const totals = new Map();
+        for (const row of Array.isArray(rows) ? rows : []) {
+            const rank = Number(row?.rank);
+            const jamiaNo = typeof row?.jamiaNo === "string" ? row.jamiaNo.trim() : "";
+            const points = pointsByRank.get(rank);
+            if (!points || !jamiaNo || jamiaNo.length > 100) continue;
+
+            const previous = totals.get(jamiaNo);
+            if (!previous || points > previous.points) {
+                totals.set(jamiaNo, { points, rank });
+            }
+        }
+        return totals;
+    };
+
+    const previousTotals = totalsFor(previousData?.result);
+    const currentTotals = totalsFor(programData.result);
+    const jamiaNos = new Set([...previousTotals.keys(), ...currentTotals.keys()]);
+
+    let awarded = 0;
+    let corrected = 0;
+    let skippedParticipants = 0;
+    const programName = String(programRows[0].name || programData.name || `Program ${programId}`);
+
+    for (const jamiaNo of jamiaNos) {
+        const previous = previousTotals.get(jamiaNo);
+        const current = currentTotals.get(jamiaNo);
+        const delta = (current?.points ?? 0) - (previous?.points ?? 0);
+        if (delta === 0) continue;
+
+        const [students] = await conn.execute(
+            `SELECT id, jamiaNo FROM students WHERE jamiaNo = ? LIMIT 1`,
+            [jamiaNo]
+        );
+        if (!students.length) {
+            skippedParticipants += 1;
+            continue;
+        }
+
+        const studentJamiaNo = students[0].jamiaNo;
+        await ensureWallet(conn, studentJamiaNo);
+
+        const [wallets] = await conn.execute(
+            `SELECT * FROM glocal_wallets WHERE jamia_no = ? FOR UPDATE`,
+            [studentJamiaNo]
+        );
+        const wallet = wallets[0];
+        if (!wallet || wallet.status !== "active") {
+            skippedParticipants += 1;
+            continue;
+        }
+
+        const before = Number(wallet.balance);
+        // Keep balances non-negative if the previous award has already been spent.
+        const adjustment = delta < 0 ? -Math.min(before, Math.abs(delta)) : delta;
+        if (adjustment === 0) {
+            skippedParticipants += 1;
+            continue;
+        }
+
+        const after = before + adjustment;
+        if (!Number.isSafeInteger(after) || after < 0) {
+            throw fail("Program result correction exceeds the wallet balance limit");
+        }
+
+        const [updated] = await conn.execute(
+            `UPDATE glocal_wallets
+             SET balance = ?,
+                 total_earned = total_earned + ?,
+                 total_redeemed = total_redeemed + ?
+             WHERE jamia_no = ? AND status = 'active'`,
+            [
+                after,
+                Math.max(adjustment, 0),
+                Math.max(-adjustment, 0),
+                studentJamiaNo
+            ]
+        );
+        if (updated.affectedRows !== 1) {
+            throw fail("Unable to apply program result points");
+        }
+
+        const detail = current
+            ? `result updated to ${placeByRank.get(current.rank)} place`
+            : `${placeByRank.get(previous.rank)} place award removed after result update`;
+        const shortfall = adjustment !== delta ? " (limited to available balance)" : "";
+        const entryType = adjustment > 0 ? "award" : "correction";
+        const description = `Program result ${entryType} [${programId}] — ${detail}: ${programName}${shortfall}`.slice(0, 240);
+
+        await conn.execute(
+            `INSERT INTO glocal_transactions (
+                reference, jamia_no, type, amount, balance_before,
+                balance_after, description, actor_id
+            ) VALUES (?, ?, 'adjustment', ?, ?, ?, ?, ?)`,
+            [
+                reference(),
+                studentJamiaNo,
+                adjustment,
+                before,
+                after,
+                description,
+                "webhook:eventpro-home"
+            ]
+        );
+
+        if (adjustment > 0) awarded += 1;
+        else corrected += 1;
+    }
+
+    return { awarded, corrected, skippedParticipants, skipped: false };
+};
+
 
 // ==========================================
 // 11. ADMIN TRANSACTION HISTORY
