@@ -13,7 +13,7 @@ const hash = (value) =>
 
 const reference = () => `GC-${crypto.randomUUID()}`;
 
-const GLocalVenueRadiusMeters = 2;
+const GLocalVenueRadiusMeters = 5;
 const EARTH_RADIUS_METERS = 6371000;
 
 const validCoordinate = (latitude, longitude) =>
@@ -395,7 +395,7 @@ exports.claimCoins = async (req, res) => {
                 { latitude: Number(latitude), longitude: Number(longitude) }
             );
             if (venueDistance > GLocalVenueRadiusMeters) {
-                throw fail("You appear to be too far from this venue. Move closer to the QR location and try again.", 403);
+                throw fail("You are too far away from this venue. Please move closer to the QR code location and scan again.", 403);
             }
 
             // Registration is separate from coin claiming. A participant must
