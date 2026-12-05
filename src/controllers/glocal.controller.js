@@ -564,7 +564,7 @@ exports.claimWelcomeReward = async (req, res) => {
                 throw fail("Welcome reward already claimed", 409);
             }
 
-            const amount = 2;
+            const amount = 1
             const before = Number(wallet.balance);
             const after = before + amount;
 
