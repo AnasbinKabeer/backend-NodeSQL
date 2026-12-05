@@ -10,7 +10,6 @@ router.get('/activities', authMiddleware, controller.getActivities);
 router.post('/claim', authMiddleware, controller.claimCoins);
 router.post('/welcome-reward', authMiddleware, controller.claimWelcomeReward);
 router.get('/transactions', authMiddleware, controller.getTransactions);
-router.post('/redeem-qr', authMiddleware, controller.generateRedeemQR);
 
 // Merchant actions
 router.post('/merchant/preview', adminMiddleware, controller.merchantPreview);

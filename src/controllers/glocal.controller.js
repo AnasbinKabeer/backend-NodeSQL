@@ -648,21 +648,25 @@ exports.getTransactions = async (req, res) => {
         const [rows] = await db.query(
             `
             SELECT
-                id,
-                reference,
-                type,
-                amount,
-                balance_before AS balanceBefore,
-                balance_after AS balanceAfter,
-                activity_id AS activityId,
-                description,
-                created_at AS createdAt
+                t.id,
+                t.reference,
+                t.type,
+                t.amount,
+                t.balance_before AS balanceBefore,
+                t.balance_after AS balanceAfter,
+                t.activity_id AS activityId,
+                t.description,
+                a.name AS merchantName,
+                t.created_at AS createdAt
 
-            FROM glocal_transactions
+            FROM glocal_transactions t
 
-            WHERE jamia_no = ?
+            LEFT JOIN admins a
+                ON a.id = t.merchant_id
 
-            ORDER BY id DESC
+            WHERE t.jamia_no = ?
+
+            ORDER BY t.id DESC
 
             LIMIT ? OFFSET ?
             `,
@@ -690,89 +694,18 @@ exports.getTransactions = async (req, res) => {
 
 
 // ==========================================
-// 5. STUDENT GENERATE REDEMPTION QR
-// POST /api/glocal/redeem-qr
-// ==========================================
-
-exports.generateRedeemQR = async (req, res) => {
-    try {
-        const result = await runTransaction(async (conn) => {
-
-            const jamiaNo = await getJamiaNo(
-                conn,
-                req.user.id
-            );
-
-            await ensureWallet(conn, jamiaNo);
-
-            // Lock wallet
-            const [rows] = await conn.execute(
-                `
-                SELECT status
-                FROM glocal_wallets
-                WHERE jamia_no = ?
-                FOR UPDATE
-                `,
-                [jamiaNo]
-            );
-
-            if (
-                !rows.length ||
-                rows[0].status !== "active"
-            ) {
-                throw fail("Wallet is blocked", 403);
-            }
-
-            const qrToken = token();
-
-            await conn.execute(
-                `
-                UPDATE glocal_wallets
-
-                SET redeem_token_hash = ?,
-                    redeem_token_expires_at =
-                        DATE_ADD(NOW(), INTERVAL 60 SECOND)
-
-                WHERE jamia_no = ?
-                `,
-                [
-                    hash(qrToken),
-                    jamiaNo
-                ]
-            );
-
-            return {
-                qrToken,
-                expiresIn: 60
-            };
-        });
-
-        return res.json({
-            success: true,
-            data: result
-        });
-
-    } catch (err) {
-        return errorResponse(
-            res,
-            err,
-            "generateRedeemQR"
-        );
-    }
-};
-
-
-// ==========================================
-// 6. MERCHANT PREVIEW STUDENT QR
+// 5. MERCHANT PREVIEW STUDENT QR
 // POST /api/glocal/merchant/preview
 // ==========================================
 
 exports.merchantPreview = async (req, res) => {
     try {
-        const { qrToken } = req.body || {};
+        const jamiaNo = typeof req.body?.jamiaNo === "string"
+            ? req.body.jamiaNo.trim()
+            : "";
 
-        if (!validToken(qrToken)) {
-            throw fail("Invalid QR token");
+        if (!jamiaNo || jamiaNo.length > 100) {
+            throw fail("Invalid Jamia number");
         }
 
         const [rows] = await db.execute(
@@ -787,17 +720,16 @@ exports.merchantPreview = async (req, res) => {
             INNER JOIN students s
                 ON s.jamiaNo = w.jamia_no
 
-            WHERE w.redeem_token_hash = ?
-                AND w.redeem_token_expires_at > NOW()
+            WHERE w.jamia_no = ?
                 AND w.status = 'active'
 
             LIMIT 1
             `,
-            [hash(qrToken)]
+            [jamiaNo]
         );
 
         if (!rows.length) {
-            throw fail("Invalid or expired QR code");
+            throw fail("No active Glocal wallet found for this Jamia number");
         }
 
         return res.json({
@@ -805,7 +737,8 @@ exports.merchantPreview = async (req, res) => {
             data: {
                 jamiaNo: rows[0].jamiaNo,
                 name: rows[0].name,
-                balance: Number(rows[0].balance)
+                balance: Number(rows[0].balance),
+                merchantName: req.admin.name
             }
         });
 
@@ -820,21 +753,31 @@ exports.merchantPreview = async (req, res) => {
 
 
 // ==========================================
-// 7. MERCHANT REDEEM COINS
+// 6. MERCHANT REDEEM COINS
 // POST /api/glocal/merchant/redeem
 // ==========================================
 
 exports.merchantRedeem = async (req, res) => {
     try {
         const {
-            qrToken,
+            jamiaNo: rawJamiaNo,
             amount,
+            purpose: rawPurpose,
             idempotencyKey
         } = req.body || {};
+        const jamiaNo = typeof rawJamiaNo === "string"
+            ? rawJamiaNo.trim()
+            : "";
+        const purpose = typeof rawPurpose === "string"
+            ? rawPurpose.trim()
+            : "";
 
         if (
-            !validToken(qrToken) ||
+            !jamiaNo ||
+            jamiaNo.length > 100 ||
             !validPositive(amount) ||
+            !purpose ||
+            purpose.length > 180 ||
             typeof idempotencyKey !== "string" ||
             idempotencyKey.length < 8 ||
             idempotencyKey.length > 100
@@ -844,8 +787,6 @@ exports.merchantRedeem = async (req, res) => {
 
         // Admin middleware sets req.admin, not req.user.
         const merchantId = String(req.admin.id);
-
-        const tokenHash = hash(qrToken);
 
         const result = await runTransaction(async (conn) => {
 
@@ -858,7 +799,7 @@ exports.merchantRedeem = async (req, res) => {
                     balance_after,
                     merchant_id,
                     redeemed_student,
-                    qr_token_hash_used
+                    description
 
                 FROM glocal_transactions
 
@@ -876,7 +817,8 @@ exports.merchantRedeem = async (req, res) => {
                 const sameRequest =
                     Number(previous.amount) === -amount &&
                     String(previous.merchant_id) === merchantId &&
-                    previous.qr_token_hash_used === tokenHash;
+                    String(previous.redeemed_student) === jamiaNo &&
+                    String(previous.description) === purpose;
 
                 if (!sameRequest) {
                     throw fail(
@@ -901,17 +843,16 @@ exports.merchantRedeem = async (req, res) => {
 
                 FROM glocal_wallets
 
-                WHERE redeem_token_hash = ?
-                    AND redeem_token_expires_at > NOW()
+                WHERE jamia_no = ?
                     AND status = 'active'
 
                 FOR UPDATE
                 `,
-                [tokenHash]
+                [jamiaNo]
             );
 
             if (!wallets.length) {
-                throw fail("Invalid or expired student QR");
+                throw fail("No active Glocal wallet found for this Jamia number");
             }
 
             const wallet = wallets[0];
@@ -924,27 +865,23 @@ exports.merchantRedeem = async (req, res) => {
 
             const after = before - amount;
 
-            // Consume QR and deduct balance
+            // Deduct the balance while keeping the participant QR reusable.
             const [updated] = await conn.execute(
                 `
                 UPDATE glocal_wallets
 
                 SET balance = balance - ?,
-                    total_redeemed = total_redeemed + ?,
-                    redeem_token_hash = NULL,
-                    redeem_token_expires_at = NULL
+                    total_redeemed = total_redeemed + ?
 
                 WHERE id = ?
                     AND balance >= ?
-                    AND redeem_token_hash = ?
-                    AND redeem_token_expires_at > NOW()
+                    AND status = 'active'
                 `,
                 [
                     amount,
                     amount,
                     wallet.id,
-                    amount,
-                    tokenHash
+                    amount
                 ]
             );
 
@@ -968,11 +905,10 @@ exports.merchantRedeem = async (req, res) => {
                     description,
                     actor_id,
                     merchant_id,
-                    redeemed_student,
-                    qr_token_hash_used
+                    redeemed_student
                 )
 
-                VALUES (?, ?, ?, 'redeem', ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, 'redeem', ?, ?, ?, ?, ?, ?, ?)
                 `,
                 [
                     ref,
@@ -981,11 +917,10 @@ exports.merchantRedeem = async (req, res) => {
                     -amount,
                     before,
                     after,
-                    "Glocal Store redemption",
+                    purpose,
                     merchantId,
                     merchantId,
-                    wallet.jamia_no,
-                    tokenHash
+                    wallet.jamia_no
                 ]
             );
 
@@ -1539,12 +1474,16 @@ exports.adminTransactions = async (req, res) => {
                 t.description,
                 t.actor_id AS actorId,
                 t.merchant_id AS merchantId,
+                a.name AS merchantName,
                 t.created_at AS createdAt
 
             FROM glocal_transactions t
 
             LEFT JOIN students s
                 ON s.jamiaNo = t.jamia_no
+
+            LEFT JOIN admins a
+                ON a.id = t.merchant_id
 
             ORDER BY t.id DESC
 
